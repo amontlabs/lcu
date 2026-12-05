@@ -667,7 +667,8 @@ function launcherRoot(file, name, script) {
  * The LCU release an upstream argv runs: `lcu ...`, or `lcu-session --user ACCOUNT -- LCU ...` (also
  * `--user=ACCOUNT`), the two forms `lcu setup` registers. Undefined for any other command.
  */
-function launchedRelease(argv, cwd, path) {
+export function launchedRelease(argv, cwd, path) {
+  if (!Array.isArray(argv) || typeof argv[0] !== 'string' || !argv[0]) return undefined;
   const first = commandFile(argv[0], cwd, path);
   const direct = launcherRoot(first, 'lcu', 'runtime.mjs');
   if (direct || !launcherRoot(first, 'lcu-session', 'session.mjs')) return direct;

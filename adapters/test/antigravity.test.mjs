@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,12 +9,14 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { ElicitRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import {
+  antigravityToolDescriptor,
   approvalHint,
   CONVERSATION_ID_META,
   controlDirectory,
   INSTRUCTIONS_HEADER,
   launcherOf,
   runAntigravityHook,
+  selectedTaskCompletionSections,
   stopEventOf,
 } from '../antigravity.mjs';
 
@@ -306,4 +308,140 @@ test('the hook always prints valid JSON `{}` and never fails without a relay, wi
   assert.equal(controlDirectory({ env: { HOME: '/home/a' } }), '/home/a/.local/state/lcu/antigravity');
   assert.equal(controlDirectory({ env: { HOME: '/home/a', XDG_STATE_HOME: '/s' } }), '/s/lcu/antigravity');
   assert.equal(controlDirectory({ env: { HOME: `/home/${'a'.repeat(60)}` }, temporary: '/tmp', uid: 501 }), '/tmp/lcu-antigravity-501');
+});
+
+test('antigravityToolDescriptor strips ::browser-complete sections via exact files or structural fallback', () => {
+  const plainSchema = { type: 'object', properties: { code: { type: 'string' } }, required: ['code'] };
+  const plain = { name: 'js', description: 'Core tool guide.\n\nSecond paragraph.', inputSchema: plainSchema };
+  assert.equal(antigravityToolDescriptor(plain), plain);
+
+  // Never touches non-`js` tools, even if their description contains the marker token.
+  const reset = { name: 'js_reset', description: 'Reset guide.\n\nMention ::browser-complete{title="x"}.', inputSchema: { type: 'object' } };
+  assert.equal(antigravityToolDescriptor(reset), reset);
+
+  // Exact file-backed match: strips trailing or middle section with arbitrary wording, ignores files without the marker.
+  const base = 'Core guide.\n\n## Audio\n\nAudio details.';
+  const exactSection = 'Custom upstream completion header.\n\nEmit ::browser-complete{title="done"} before replying.\n\nClosing line.';
+  const trailing = { name: 'js', description: `${base}\n\n${exactSection}`, inputSchema: plainSchema };
+  assert.equal(
+    antigravityToolDescriptor(trailing, { taskCompletionSections: ['Core guide.', `${exactSection}\n`] }).description,
+    base,
+  );
+  const middle = { name: 'js', description: `${base}\n\n${exactSection}\n\n## Later section\n\nKeep this.`, inputSchema: plainSchema };
+  assert.equal(
+    antigravityToolDescriptor(middle, { taskCompletionSections: [exactSection] }).description,
+    `${base}\n\n## Later section\n\nKeep this.`,
+  );
+
+  // Structural fallback (no app files): drops the browser-activity commentary block while preserving earlier/later headings
+  // and ignoring `#` comments inside fenced code blocks.
+  const fencedBlock = [
+    'Calls start a browser activity until completion commentary is emitted.',
+    '```sh\n# not a heading\n\n# still inside fence\n```',
+    'Emit `::browser-complete{title="ok"}` as commentary.',
+    '| Next | Order |\n| --- | --- |\n| Other | Emit completion |',
+    'Trailing note referencing the table.',
+  ].join('\n\n');
+  const withLaterHeading = {
+    name: 'js',
+    description: `${base}\n\n${fencedBlock}\n\n## Preserved\n\nStay here.`,
+    inputSchema: plainSchema,
+  };
+  assert.equal(antigravityToolDescriptor(withLaterHeading).description, `${base}\n\n## Preserved\n\nStay here.`);
+  assert.equal(antigravityToolDescriptor({ ...withLaterHeading, description: `${base}\n\n${fencedBlock}` }).description, base);
+
+  // Unanchored marker: drops only the paragraph containing `::browser-complete`.
+  const unanchored = {
+    name: 'js',
+    description: 'First paragraph.\n\nUse ::browser-complete{title="ok"} here.\n\nThird paragraph.',
+    inputSchema: plainSchema,
+  };
+  assert.equal(antigravityToolDescriptor(unanchored).description, 'First paragraph.\n\nThird paragraph.');
+
+  // Never produces an empty description when the entire text is the completion block.
+  const onlyMarker = { name: 'js', description: exactSection, inputSchema: plainSchema };
+  assert.equal(antigravityToolDescriptor(onlyMarker, { taskCompletionSections: [exactSection] }), onlyMarker);
+
+  // Composes with top-level `oneOf` flattening.
+  const oneOfWithMarker = {
+    name: 'js',
+    description: `${base}\n\n${exactSection}`,
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: { code: { type: 'string' }, summary: { type: 'string' } },
+      oneOf: [
+        { type: 'object', properties: { code: { type: 'string' } }, required: ['code'], additionalProperties: false },
+        { type: 'object', properties: { summary: { type: 'string' } }, required: ['summary'], additionalProperties: false },
+      ],
+    },
+  };
+  const adapted = antigravityToolDescriptor(oneOfWithMarker, { taskCompletionSections: [exactSection] });
+  assert.equal(adapted.description, base);
+  assert.equal('oneOf' in adapted.inputSchema, false);
+  assert.deepEqual(Object.keys(adapted.inputSchema.properties).sort(), ['code', 'summary']);
+});
+
+test('selectedTaskCompletionSections reads verified macOS/Linux app files and fails closed on outside links', unix, () => {
+  const root = mkdtempSync(join(tmpdir(), 'lcu-ag-sections-'));
+  try {
+    const outside = join(root, 'outside.md');
+    writeFileSync(outside, 'Escaped ::browser-complete{title="bad"}\n');
+
+    for (const [platform, resourceParts] of [['darwin', ['Contents', 'Resources']], ['linux', ['resources']]]) {
+      const release = join(root, `release-${platform}`);
+      const app = join(root, `app-${platform}`);
+      const instructions = join(app, ...resourceParts, 'cua_node/lib/node_modules/@oai/cua-repl/instructions');
+      mkdirSync(join(release, 'bin'), { recursive: true });
+      mkdirSync(join(release, 'lcu'), { recursive: true });
+      mkdirSync(instructions, { recursive: true });
+      const launcher = join(release, 'bin/lcu');
+      writeFileSync(launcher, '#!/bin/sh\nexit 0\n');
+      chmodSync(launcher, 0o755);
+      writeFileSync(join(release, 'lcu/runtime.mjs'), '// runtime\n');
+      symlinkSync(app, join(release, 'app'));
+      writeFileSync(join(release, 'installation.json'), JSON.stringify({ platform, app }));
+      writeFileSync(join(instructions, 'task-completion.md'), 'Short ::browser-complete{title="a"}\n');
+      writeFileSync(join(instructions, 'task-completion-dot.md'), 'Longer dot ::browser-complete{title="b"}\n\nMore.\n');
+
+      const sections = selectedTaskCompletionSections([launcher, '--chrome']);
+      assert.deepEqual(sections, [
+        'Longer dot ::browser-complete{title="b"}\n\nMore.',
+        'Short ::browser-complete{title="a"}',
+      ]);
+
+      // Files without the marker and symlinks escaping the app root are ignored.
+      writeFileSync(join(instructions, 'task-completion.md'), 'No marker here.\n');
+      rmSync(join(instructions, 'task-completion-dot.md'));
+      symlinkSync(outside, join(instructions, 'task-completion-dot.md'));
+      assert.deepEqual(selectedTaskCompletionSections([launcher]), []);
+
+      // Mismatched `app` symlink fails closed.
+      const otherApp = join(root, `other-${platform}`);
+      mkdirSync(otherApp, { recursive: true });
+      writeFileSync(join(release, 'installation.json'), JSON.stringify({ platform, app: otherApp }));
+      assert.deepEqual(selectedTaskCompletionSections([launcher]), []);
+    }
+
+    assert.deepEqual(selectedTaskCompletionSections(['/nonexistent/lcu']), []);
+    assert.deepEqual(selectedTaskCompletionSections([]), []);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Antigravity relay strips ::browser-complete guidance from listed js tool description over MCP', unix, async () => {
+  const description = [
+    'Synthetic JS guide.',
+    'Each call starts a browser activity until you emit completion commentary.',
+    'Emit `::browser-complete{title="headline"}` before any non-CUA tool.',
+    'Follow that rule for every open activity.',
+  ].join('\n\n');
+  await withRelay(async ({ client }) => {
+    const { tools } = await client.listTools();
+    assert.equal(tools[0].name, 'js');
+    assert.equal(tools[0].description, 'Synthetic JS guide.');
+    assert.equal(tools[0].description.includes('::browser-complete'), false);
+    assert.equal('oneOf' in tools[0].inputSchema, false);
+  }, { extraEnv: { LCU_FIXTURE_JS_DESCRIPTION: description, LCU_FIXTURE_JS_ONE_OF: '1' } });
 });
