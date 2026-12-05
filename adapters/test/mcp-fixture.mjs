@@ -58,7 +58,7 @@ const jsInputSchema = process.env.LCU_FIXTURE_JS_ONE_OF ? {
   ],
 } : { type: 'object', properties: { code: { type: 'string' } }, required: ['code'], additionalProperties: false };
 server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [
-  { name: 'js', description: 'Original JS description.', inputSchema: jsInputSchema },
+  { name: 'js', description: process.env.LCU_FIXTURE_JS_DESCRIPTION ?? 'Original JS description.', inputSchema: jsInputSchema },
   { name: 'js_reset', description: 'Original reset description.', inputSchema: {
     type: 'object', properties: {}, additionalProperties: false,
   } },
