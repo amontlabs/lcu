@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { accessSync, chmodSync, constants, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
-import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { pathToFileURL } from 'node:url';
 import { openDiagnosticLog } from './diagnostics.mjs';
@@ -667,8 +667,7 @@ function launcherRoot(file, name, script) {
  * The LCU release an upstream argv runs: `lcu ...`, or `lcu-session --user ACCOUNT -- LCU ...` (also
  * `--user=ACCOUNT`), the two forms `lcu setup` registers. Undefined for any other command.
  */
-export function launchedRelease(argv, cwd, path) {
-  if (!Array.isArray(argv) || typeof argv[0] !== 'string' || !argv[0]) return undefined;
+function launchedRelease(argv, cwd, path) {
   const first = commandFile(argv[0], cwd, path);
   const direct = launcherRoot(first, 'lcu', 'runtime.mjs');
   if (direct || !launcherRoot(first, 'lcu-session', 'session.mjs')) return direct;
@@ -679,30 +678,105 @@ export function launchedRelease(argv, cwd, path) {
 }
 
 /**
- * A comparable identity of the macOS app build the upstream argv selects, read from disk without starting
- * anything: the app the release's installation descriptor selects (as `lcu/runtime.mjs` checks it: absolute,
- * and the release's `app` link resolves to it) and the device, inode and change time of APP_BUILD_FILES, which
- * an in-place app update replaces. Undefined off macOS, for a command that is not an LCU launcher, or when any
- * of it cannot be read (an update in progress, for one).
+ * The app the upstream argv's LCU release selects, read from disk without starting anything: `{platform, app}`
+ * with the real path of the app its installation descriptor names, checked as `lcu/runtime.mjs` checks it
+ * (absolute, and the release's `app` link resolves to it). Undefined for a command that is not an LCU launcher
+ * or when any of it cannot be read.
  */
-export function selectedAppBuild(argv, { cwd, env = process.env, platform = process.platform } = {}) {
-  if (platform !== 'darwin' || !Array.isArray(argv) || typeof argv[0] !== 'string' || !argv[0]) return undefined;
+function selectedApp(argv, { cwd, env = process.env } = {}) {
+  if (!Array.isArray(argv) || typeof argv[0] !== 'string' || !argv[0]) return undefined;
   try {
     const root = launchedRelease(argv, cwd, env?.PATH);
     if (!root) return undefined;
     const descriptor = JSON.parse(readFileSync(join(root, 'installation.json'), 'utf8'));
-    if (descriptor?.platform !== 'darwin' || typeof descriptor.app !== 'string' || !isAbsolute(descriptor.app)) {
-      return undefined;
-    }
+    if (typeof descriptor?.app !== 'string' || !isAbsolute(descriptor.app)) return undefined;
     const app = realpathSync(descriptor.app);
     if (app !== realpathSync(join(root, 'app'))) return undefined;
-    return JSON.stringify({ app, files: APP_BUILD_FILES.map(file => {
-      const stat = statSync(join(app, file), { bigint: true });
+    return { platform: descriptor.platform ?? 'linux', app };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * A comparable identity of the macOS app build the upstream argv selects (selectedApp): the app and the device,
+ * inode and change time of APP_BUILD_FILES, which an in-place app update replaces. Undefined off macOS, for a
+ * command that is not an LCU launcher, or when any of it cannot be read (an update in progress, for one).
+ */
+export function selectedAppBuild(argv, { cwd, env = process.env, platform = process.platform } = {}) {
+  if (platform !== 'darwin') return undefined;
+  const selected = selectedApp(argv, { cwd, env });
+  if (selected?.platform !== 'darwin') return undefined;
+  try {
+    return JSON.stringify({ app: selected.app, files: APP_BUILD_FILES.map(file => {
+      const stat = statSync(join(selected.app, file), { bigint: true });
       return [String(stat.dev), String(stat.ino), String(stat.ctimeNs)];
     }) });
   } catch {
     return undefined;
   }
+}
+
+/** The ChatGPT desktop UI's completion directive, which `@oai/cua-repl` documents in `js.description`. */
+const BROWSER_COMPLETE = '::browser-complete';
+/** The `@oai/cua-repl` instruction files that document it; one is appended to `js.description`. */
+const TASK_COMPLETION_FILES = ['task-completion.md', 'task-completion-dot.md'];
+const MAX_TASK_COMPLETION_BYTES = 64 * 1024;
+
+/**
+ * The selected app's `@oai/cua-repl` task-completion sections that carry BROWSER_COMPLETE, trimmed at the end as
+ * `@oai/cua-repl` loads them and longest first, for stripBrowserCompleteDescriptor. Only regular files that
+ * resolve inside the app are read. Empty off macOS and Linux, for a command that is not an LCU launcher, or when
+ * none can be read.
+ */
+export function selectedTaskCompletionSections(argv, { cwd, env = process.env } = {}) {
+  const selected = selectedApp(argv, { cwd, env });
+  if (selected?.platform !== 'darwin' && selected?.platform !== 'linux') return [];
+  const { platform, app } = selected;
+  const inside = app.endsWith(sep) ? app : `${app}${sep}`;
+  const directory = join(app, ...(platform === 'darwin' ? ['Contents', 'Resources'] : ['resources']),
+    'cua_node', 'lib', 'node_modules', '@oai', 'cua-repl', 'instructions');
+  const sections = [];
+  for (const name of TASK_COMPLETION_FILES) {
+    try {
+      const file = realpathSync(join(directory, name));
+      if (!file.startsWith(inside)) continue;
+      const stat = statSync(file);
+      if (!stat.isFile() || stat.size > MAX_TASK_COMPLETION_BYTES) continue;
+      const text = readFileSync(file, 'utf8').trimEnd();
+      if (text.includes(BROWSER_COMPLETE)) sections.push(text);
+    } catch { /* absent or unreadable */ }
+  }
+  return sections.sort((a, b) => b.length - a.length);
+}
+
+/**
+ * The `js` descriptor without its task-completion section, for a host that cannot act on BROWSER_COMPLETE.
+ * `@oai/cua-repl` appends one of `sections` (selectedTaskCompletionSections) to `js.description`, separated by a
+ * blank line, whenever a surface is enabled; only the ChatGPT desktop UI acts on it. Only an exact section is
+ * removed. When that would leave no text, or BROWSER_COMPLETE would remain, the tool is returned unchanged and
+ * `tool_description_unchanged` is logged. Any other tool is returned as it is. Logs metadata only, never text.
+ */
+export function stripBrowserCompleteDescriptor(tool, sections = [], { log } = {}) {
+  const description = tool?.description;
+  if (tool?.name !== 'js' || typeof description !== 'string' || !description.includes(BROWSER_COMPLETE)) return tool;
+  const valid = (Array.isArray(sections) ? sections : [])
+    .filter(section => typeof section === 'string' && section.includes(BROWSER_COMPLETE))
+    .map(section => section.trimEnd()).sort((a, b) => b.length - a.length);
+  let next = description;
+  for (const section of valid) {
+    if (next.endsWith(`\n\n${section}`)) next = next.slice(0, -(section.length + 2));
+    else if (next.startsWith(`${section}\n\n`)) next = next.slice(section.length + 2);
+    else next = next.replace(`\n\n${section}\n\n`, '\n\n');
+  }
+  if (!next.trim() || next.includes(BROWSER_COMPLETE)) {
+    log?.event('tool_description_unchanged', { tool: tool.name,
+      reason: valid.length ? 'task_completion_mismatch' : 'task_completion_unavailable' });
+    return tool;
+  }
+  log?.event('tool_description_adapted', { tool: tool.name, reason: 'browser_complete',
+    before: Buffer.byteLength(description), after: Buffer.byteLength(next) });
+  return { ...tool, description: next };
 }
 
 /**
@@ -771,10 +845,12 @@ export async function callOutcome(call) {
 /**
  * Transport and lifecycle bridge only. The installed original server owns CUA behavior. `appBuild` (tests)
  * replaces selectedAppBuild of `command` for the app-update restart (createAppUpdateRestart).
+ * `stripBrowserComplete` (a host that cannot act on `::browser-complete`) lists `js` through
+ * stripBrowserCompleteDescriptor, with the sections of the app each original server starts from.
  */
 export function createCuaClient({
   command, cwd, env, onElicitation, allowedOrigins = [], adapter = 'client', log = openDiagnosticLog({ adapter }),
-  appBuild,
+  appBuild, stripBrowserComplete = false,
 }) {
   if (!Array.isArray(command) || command.length === 0 || command.some(part => typeof part !== 'string' || !part)) {
     throw new TypeError('command must be a nonempty argv array');
@@ -799,7 +875,7 @@ export function createCuaClient({
   const baseEnv = env ?? process.env;
   const restarts = createAppUpdateRestart({ log,
     build: appBuild ?? (() => selectedAppBuild(command, { cwd, env: baseEnv })) });
-  // The current original server: { client, transport, stderr, generation, controlSocketPath }.
+  // The current original server: { client, transport, stderr, generation, controlSocketPath, taskCompletionSections }.
   let link;
   let children = 0;
   let connected = false;
@@ -839,6 +915,10 @@ export function createCuaClient({
   /** A new, not yet started original server; each gets its own control socket name. */
   function openLink() {
     const generation = restarts.begin();
+    // Read as the build is recorded, before this server starts, so they match the app it runs; a restart after
+    // an app update reads the updated app's.
+    const taskCompletionSections = stripBrowserComplete
+      ? selectedTaskCompletionSections(command, { cwd, env: baseEnv }) : [];
     children += 1;
     const controlSocketPath = controlDirectory
       ? join(controlDirectory, children === 1 ? 'c.sock' : `c${children}.sock`) : undefined;
@@ -854,7 +934,7 @@ export function createCuaClient({
       capabilities: { elicitation: {} },
     });
     client.setRequestHandler(ElicitRequestSchema, elicitationHandler);
-    return { client, transport, stderr, generation, controlSocketPath };
+    return { client, transport, stderr, generation, controlSocketPath, taskCompletionSections };
   }
 
   /** Connect `next` and list its tools; on failure it is closed and the error carries its last stderr lines. */
@@ -868,7 +948,8 @@ export function createCuaClient({
       const listed = await next.client.listTools(undefined, { timeout: CONNECT_TIMEOUT_MS });
       const found = listed.tools.filter(tool => MODEL_TOOLS.has(tool.name));
       if (found.length !== MODEL_TOOLS.size) throw new Error('Original CUA js/js_reset tools are missing');
-      return found;
+      return stripBrowserComplete
+        ? found.map(tool => stripBrowserCompleteDescriptor(tool, next.taskCompletionSections, { log })) : found;
     } catch (error) {
       if (!reported) log.event('upstream_connect', { ms: Date.now() - started, ok: false });
       await next.client.close().catch(() => {});

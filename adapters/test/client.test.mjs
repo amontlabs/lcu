@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,8 +12,10 @@ import { ElicitRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import {
   callWithDeadline, createApprovalGate, createCuaClient, createWorkerTurns, mergedToolDescriptor,
   nativeAppApprovalOptions,
-  nativeAppApprovalResponse, relayElicitation, sendControlRequest, TURN_CLEANUP_TIMEOUT_CODE,
+  nativeAppApprovalResponse, relayElicitation, selectedTaskCompletionSections, sendControlRequest,
+  stripBrowserCompleteDescriptor, TURN_CLEANUP_TIMEOUT_CODE,
 } from '../client.mjs';
+import { releaseTree } from './release-tree.mjs';
 
 // Host control is a macOS feature, but sendControlRequest only needs a net
 // endpoint; Windows has no Unix sockets in temp directories, so use a pipe.
@@ -449,4 +451,130 @@ test('mergedToolDescriptor flattens top-level oneOf and anyOf schemas and leaves
     },
   };
   assert.deepEqual(mergedToolDescriptor(sharedRequired).inputSchema.required, ['a']);
+});
+
+function captureLog() {
+  const events = [];
+  return { events, path: undefined, event(type, fields) { events.push({ event: type, ...fields }); } };
+}
+
+// Synthetic sections shaped like @oai/cua-repl's task-completion files; no upstream text.
+const SECTION = 'Completion rule.\n\nEmit ::browser-complete{title="done"} before replying.';
+const JS_SCHEMA = { type: 'object', properties: { code: { type: 'string' } }, required: ['code'] };
+
+/** Strip `description` with `sections`, returning the result, the input tool and the logged events. */
+function strip(description, sections) {
+  const log = captureLog();
+  const tool = { name: 'js', description, inputSchema: JS_SCHEMA };
+  return { tool, result: stripBrowserCompleteDescriptor(tool, sections, { log }), events: log.events };
+}
+
+test('stripBrowserCompleteDescriptor removes only an exact task-completion section and logs metadata only', () => {
+  // Trailing, as @oai/cua-repl appends it; files end with a newline, and sections without the marker are ignored.
+  const trailing = strip(`Guide.\n\n${SECTION}`, [`${SECTION}\n`, 'No marker.']);
+  assert.deepEqual(trailing.result, { name: 'js', description: 'Guide.', inputSchema: JS_SCHEMA });
+  assert.deepEqual(trailing.events, [{ event: 'tool_description_adapted', tool: 'js', reason: 'browser_complete',
+    before: Buffer.byteLength(`Guide.\n\n${SECTION}`), after: Buffer.byteLength('Guide.') }]);
+  assert.equal(trailing.tool.description, `Guide.\n\n${SECTION}`, 'the original descriptor is not changed');
+  assert.equal(JSON.stringify(trailing.events).includes('Guide'), false);
+  assert.equal(JSON.stringify(trailing.events).includes('Completion rule'), false);
+  // Middle and leading.
+  assert.equal(strip(`Guide.\n\n${SECTION}\n\nLater.`, [SECTION]).result.description, 'Guide.\n\nLater.');
+  assert.equal(strip(`${SECTION}\n\nLater.`, [SECTION]).result.description, 'Later.');
+  // The longest section is matched first, so a shorter one that ends it leaves nothing of it behind.
+  const longer = `Preface.\n\n${SECTION}`;
+  assert.equal(strip(`Guide.\n\n${longer}`, [SECTION, longer]).result.description, 'Guide.');
+  // Other tools and descriptions without the marker are returned as they are, with nothing logged.
+  for (const tool of [{ name: 'js_reset', description: `Reset.\n\n${SECTION}` }, { name: 'js', description: 'Guide.' },
+    { name: 'js' }]) {
+    const log = captureLog();
+    assert.equal(stripBrowserCompleteDescriptor(tool, [SECTION], { log }), tool);
+    assert.deepEqual(log.events, []);
+  }
+});
+
+test('stripBrowserCompleteDescriptor leaves the tool unchanged when no exact section can be removed', () => {
+  for (const [description, sections, reason] of [
+    [`Guide.\n\n${SECTION}`, [], 'task_completion_unavailable'],
+    [`Guide.\n\n${SECTION}`, ['No marker.'], 'task_completion_unavailable'],
+    [`Guide.\n\n${SECTION}`, undefined, 'task_completion_unavailable'],
+    [`Guide.\n\n${SECTION}`, [SECTION.replace('before', 'after')], 'task_completion_mismatch'],
+    [`Guide.\n${SECTION}`, [SECTION], 'task_completion_mismatch'],
+    [SECTION, [SECTION], 'task_completion_mismatch'],
+    [` \n\n${SECTION}`, [SECTION], 'task_completion_mismatch'],
+    [`Use ::browser-complete here.\n\n${SECTION}`, [SECTION], 'task_completion_mismatch'],
+  ]) {
+    const { tool, result, events } = strip(description, sections);
+    assert.equal(result, tool, JSON.stringify(description));
+    assert.deepEqual(events, [{ event: 'tool_description_unchanged', tool: 'js', reason }]);
+  }
+  const tool = { name: 'js', description: SECTION };
+  assert.equal(stripBrowserCompleteDescriptor(tool, [SECTION]), tool, 'no log needed');
+});
+
+test('selectedTaskCompletionSections reads the selected app\'s marked files on macOS and Linux only',
+  { skip: process.platform === 'win32' }, () => {
+  const directory = mkdtempSync(join(tmpdir(), 'lcu-task-completion-'));
+  try {
+    const outside = join(directory, 'outside.md');
+    writeFileSync(outside, 'Outside ::browser-complete{title="x"}\n');
+    for (const platform of ['darwin', 'linux']) {
+      const { app, root, launcher, instructions } = releaseTree(directory, { platform, files: {
+        'task-completion.md': 'Short ::browser-complete{title="a"}\n',
+        'task-completion-dot.md': 'Longer ::browser-complete{title="b"}\n\nMore.\n\n',
+      } });
+      const expected = ['Longer ::browser-complete{title="b"}\n\nMore.', 'Short ::browser-complete{title="a"}'];
+      const session = join(root, 'bin', 'lcu-session');
+      assert.deepEqual(selectedTaskCompletionSections([launcher, '--chrome']), expected);
+      assert.deepEqual(selectedTaskCompletionSections(['lcu'], { env: { PATH: join(root, 'bin') } }), expected);
+      assert.deepEqual(selectedTaskCompletionSections([session, '--user', 'me', '--', launcher]), expected);
+      assert.deepEqual(selectedTaskCompletionSections([session, '--user=me', '--', launcher]), expected);
+      // Only regular files inside the app that carry the marker and are at most 64 KiB are read.
+      writeFileSync(join(instructions, 'task-completion.md'), 'No marker.\n');
+      rmSync(join(instructions, 'task-completion-dot.md'));
+      symlinkSync(outside, join(instructions, 'task-completion-dot.md'));
+      assert.deepEqual(selectedTaskCompletionSections([launcher]), []);
+      writeFileSync(join(instructions, 'task-completion.md'), `::browser-complete${' '.repeat(64 * 1024)}`);
+      assert.deepEqual(selectedTaskCompletionSections([launcher]), []);
+      rmSync(join(instructions, 'task-completion.md'));
+      mkdirSync(join(instructions, 'task-completion.md'));
+      assert.deepEqual(selectedTaskCompletionSections([launcher]), []);
+      rmSync(join(instructions, 'task-completion.md'), { recursive: true });
+      writeFileSync(join(instructions, 'task-completion.md'), 'Short ::browser-complete{title="a"}\n');
+      assert.deepEqual(selectedTaskCompletionSections([launcher]), ['Short ::browser-complete{title="a"}']);
+      // A descriptor that does not select the release's app link, or another platform, selects nothing.
+      writeFileSync(join(root, 'installation.json'), JSON.stringify({ platform, app: directory }));
+      assert.deepEqual(selectedTaskCompletionSections([launcher]), []);
+      writeFileSync(join(root, 'installation.json'), JSON.stringify({ platform: 'windows', app }));
+      assert.deepEqual(selectedTaskCompletionSections([launcher]), []);
+    }
+    for (const argv of [command, ['/nonexistent/lcu'], [], [''], undefined]) {
+      assert.deepEqual(selectedTaskCompletionSections(argv), []);
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('the shared client lists js unchanged unless the relay opts into stripping ::browser-complete', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'lcu-strip-client-'));
+  const section = join(directory, 'task-completion.md');
+  writeFileSync(section, `${SECTION}\n`);
+  const env = { ...process.env, LCU_FIXTURE_TASK_COMPLETION: section };
+  try {
+    for (const stripBrowserComplete of [undefined, true]) {
+      const log = captureLog();
+      const bridge = createCuaClient({ command, env, log, ...(stripBrowserComplete ? { stripBrowserComplete } : {}) });
+      try {
+        await bridge.connect();
+        assert.equal(bridge.publicTools()[0].description, `Original JS description.\n\n${SECTION}`);
+        // This command is not an LCU launcher, so no app sections can be read: fail closed.
+        assert.deepEqual(log.events.filter(entry => entry.event.startsWith('tool_description')),
+          stripBrowserComplete ? [{ event: 'tool_description_unchanged', tool: 'js',
+            reason: 'task_completion_unavailable' }] : []);
+      } finally { await bridge.close(); }
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });

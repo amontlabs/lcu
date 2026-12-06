@@ -1,23 +1,21 @@
 // Antigravity relay: a stdio MCP server for Google Antigravity (CLI, App, IDE) in front of the original runtime,
 // through the shared client. Antigravity writes MCP initialization instructions to disk instead of injecting them
 // into the model context, rejects eager tools whose input schema has a top-level `oneOf` (which conflicts with
-// Antigravity's injected `toolSummary` field), lacks ChatGPT/Codex's assistant commentary channel (so the original
-// `js` description's `::browser-complete` completion directive leaks into chat and causes premature `NO_TOOL_CALL`
-// turn ends right before `read_file` on offloaded screenshots/output), and Antigravity CLI 1.5.11 cancels
-// `elicitation/create` requests immediately even though it advertises elicitation support. Antigravity's own command
-// hooks (`antigravity.mjs --hook`, installed by `lcu setup --agent antigravity`) reach this relay over a private
-// Unix socket named for the Antigravity process that runs both: they deliver the original instructions once per
-// conversation through `injectSteps` and end turns on `Stop` (while preserving concurrent conversations and
-// subagents using Antigravity's per-call `_meta["antigravity.google/conversation_id"]`). Native-app approvals are
-// forwarded as a form when the client advertises form elicitation; when the client cancels or cannot show the
-// prompt, the call result tells the model to run `lcu apps allow <App>` itself (Touch ID or password, lasting until
-// revoked) and to offer `lcu apps revoke <App>` when its task is done.
-import { readFileSync, realpathSync, statSync } from 'node:fs';
-import { isAbsolute, join, sep } from 'node:path';
+// Antigravity's injected `toolSummary` field), and Antigravity CLI 1.5.11 cancels `elicitation/create` requests
+// immediately even though it advertises elicitation support. The original `js` description also carries
+// `@oai/cua-repl`'s task-completion section, whose `::browser-complete` directive only the ChatGPT desktop UI
+// acts on, so the shared client lists `js` without that exact section (`stripBrowserComplete`). Antigravity's own
+// command hooks (`antigravity.mjs --hook`, installed by `lcu setup --agent antigravity`) reach this relay over a
+// private Unix socket named for the Antigravity process that runs both: they deliver the original instructions
+// once per conversation through `injectSteps` and end turns on `Stop` (while preserving concurrent conversations
+// and subagents using Antigravity's per-call `_meta["antigravity.google/conversation_id"]`). Native-app approvals
+// are forwarded as a form when the client advertises form elicitation; when the client cancels or cannot show the
+// prompt, the call result tells the model to run `lcu apps allow <App>` itself (Touch ID or password, lasting
+// until revoked) and to offer `lcu apps revoke <App>` when its task is done.
+import { readFileSync } from 'node:fs';
 import {
   APPROVAL_TIMEOUT_MS,
   isMainModule,
-  launchedRelease,
   mergedToolDescriptor,
   nativeAppApprovalOptions,
   nativeApprovalForm,
@@ -43,125 +41,6 @@ export const CONVERSATION_ID_META = 'antigravity.google/conversation_id';
 /** Ancestors of the hook checked for a relay: `sh -c`, then Antigravity (plus wrappers). */
 const HOOK_ANCESTORS = 4;
 const APPROVAL_REASON = 'Antigravity could not show the approval prompt';
-const BROWSER_COMPLETE_MARKER = '::browser-complete';
-const TASK_COMPLETION_FILES = ['task-completion.md', 'task-completion-dot.md'];
-const CUA_REPL_INSTRUCTIONS = ['cua_node', 'lib', 'node_modules', '@oai', 'cua-repl', 'instructions'];
-const MAX_TASK_COMPLETION_BYTES = 64 * 1024;
-const MARKDOWN_HEADING = /^#{1,6}\s/;
-const ACTIVITY_BLOCK_START = /\bbrowser activity\b/i;
-const ACTIVITY_COMPLETION_REF = /\bcompletion commentary\b/i;
-
-/**
- * Read the selected app's `@oai/cua-repl` task-completion instruction files when they carry `::browser-complete`.
- * Matching those exact files removes the ChatGPT/Codex UI commentary directive cleanly without copying upstream prose.
- */
-export function selectedTaskCompletionSections(argv, { cwd, env = process.env } = {}) {
-  const root = launchedRelease(argv, cwd, env?.PATH);
-  if (!root) return [];
-  try {
-    const descriptor = JSON.parse(readFileSync(join(root, 'installation.json'), 'utf8'));
-    const platform = descriptor?.platform ?? 'linux';
-    if ((platform !== 'darwin' && platform !== 'linux') ||
-        typeof descriptor.app !== 'string' || !isAbsolute(descriptor.app)) {
-      return [];
-    }
-    const app = realpathSync(descriptor.app);
-    if (app !== realpathSync(join(root, 'app'))) return [];
-    const prefix = app.endsWith(sep) ? app : `${app}${sep}`;
-    const resources = join(app, ...(platform === 'darwin' ? ['Contents', 'Resources'] : ['resources']));
-    const directory = join(resources, ...CUA_REPL_INSTRUCTIONS);
-    const sections = [];
-    for (const file of TASK_COMPLETION_FILES) {
-      try {
-        const candidate = realpathSync(join(directory, file));
-        if (!candidate.startsWith(prefix)) continue;
-        const stat = statSync(candidate);
-        if (!stat.isFile() || stat.size > MAX_TASK_COMPLETION_BYTES) continue;
-        const text = readFileSync(candidate, 'utf8').trimEnd();
-        if (text.includes(BROWSER_COMPLETE_MARKER)) sections.push(text);
-      } catch {
-        // Absent or unreadable; fall through to any other file or structural stripping.
-      }
-    }
-    return sections.sort((a, b) => b.length - a.length);
-  } catch {
-    return [];
-  }
-}
-
-function removeExactSection(description, section) {
-  if (!section || !section.includes(BROWSER_COMPLETE_MARKER)) return description;
-  if (description === section) return '';
-  if (description.endsWith(`\n\n${section}`)) return description.slice(0, -(section.length + 2));
-  if (description.startsWith(`${section}\n\n`)) return description.slice(section.length + 2);
-  const middle = `\n\n${section}\n\n`;
-  const index = description.indexOf(middle);
-  return index >= 0 ? `${description.slice(0, index)}\n\n${description.slice(index + middle.length)}` : description;
-}
-
-function paragraphHeadingFlags(paragraphs) {
-  let fence;
-  return paragraphs.map(paragraph => {
-    const heading = !fence && MARKDOWN_HEADING.test(paragraph);
-    for (const line of paragraph.split(/\r?\n/)) {
-      const match = /^(`{3,}|~{3,})/.exec(line);
-      if (!match) continue;
-      if (!fence) fence = match[1];
-      else if (match[1][0] === fence[0] && match[1].length >= fence.length && !line.slice(match[1].length).trim()) {
-        fence = undefined;
-      }
-    }
-    return heading;
-  });
-}
-
-function stripBrowserComplete(description, sections = []) {
-  let next = description;
-  for (const section of sections) {
-    const trimmed = typeof section === 'string' ? section.trimEnd() : '';
-    let updated;
-    while ((updated = removeExactSection(next, trimmed)) !== next) next = updated;
-  }
-  while (next.includes(BROWSER_COMPLETE_MARKER)) {
-    const paragraphs = next.split('\n\n');
-    const markerIndex = paragraphs.findIndex(paragraph => paragraph.includes(BROWSER_COMPLETE_MARKER));
-    if (markerIndex < 0) break;
-    const isHeading = paragraphHeadingFlags(paragraphs);
-    let start = -1;
-    for (let i = markerIndex; i >= 0; i--) {
-      if (i < markerIndex && isHeading[i]) break;
-      if (ACTIVITY_BLOCK_START.test(paragraphs[i]) && ACTIVITY_COMPLETION_REF.test(paragraphs[i])) {
-        start = i;
-      }
-    }
-    if (start >= 0) {
-      let end = markerIndex + 1;
-      while (end < paragraphs.length && !isHeading[end]) end++;
-      paragraphs.splice(start, end - start);
-    } else {
-      paragraphs.splice(markerIndex, 1);
-    }
-    next = paragraphs.join('\n\n');
-  }
-  return next.trim() ? next : description;
-}
-
-/**
- * The descriptor Antigravity gets for an original public tool: merges top-level `oneOf`/`anyOf` input schemas
- * (`mergedToolDescriptor`) and removes the ChatGPT/Codex UI `::browser-complete` completion-commentary section
- * from `js.description`. Exact `taskCompletionSections` from the selected app are stripped first; if the marker
- * still remains (e.g. a wrapped command or bundled instructions), the enclosing browser-activity commentary block
- * (or only the marker paragraph when unanchored) is dropped. Never returns an empty description.
- */
-export function antigravityToolDescriptor(tool, { taskCompletionSections = [] } = {}) {
-  const merged = mergedToolDescriptor(tool);
-  if (merged.name !== 'js' || typeof merged.description !== 'string' ||
-      !merged.description.includes(BROWSER_COMPLETE_MARKER)) {
-    return merged;
-  }
-  const description = stripBrowserComplete(merged.description, taskCompletionSections);
-  return description === merged.description ? merged : { ...merged, description };
-}
 
 /**
  * The private directory of relay sockets: `LCU_ANTIGRAVITY_CONTROL_DIR` (tests), else LCU's state or temporary
@@ -189,6 +68,7 @@ export function stopEventOf(terminationReason) {
 export function runAntigravityRelay({ env = process.env, directory = controlDirectory({ env }), ...options } = {}) {
   return runHookRelay({
     ...options, env, directory, name: 'antigravity', host: 'Antigravity', approvalReason: APPROVAL_REASON,
+    stripBrowserComplete: true,
     harness: (relay) => {
       const { client, sessions, fallback, stateOf, finish, noteApproval } = relay;
       // Most recently observed conversation id from hooks (used only when `_meta` omits `conversation_id`).
@@ -280,15 +160,7 @@ export function runAntigravityRelay({ env = process.env, directory = controlDire
       return {
         onHook,
         onElicitation,
-        describeTool: tool => {
-          if (tool.name !== 'js' || typeof tool.description !== 'string' ||
-              !tool.description.includes(BROWSER_COMPLETE_MARKER)) {
-            return mergedToolDescriptor(tool);
-          }
-          return antigravityToolDescriptor(tool, {
-            taskCompletionSections: selectedTaskCompletionSections(options.command, { cwd: options.cwd, env }),
-          });
-        },
+        describeTool: mergedToolDescriptor,
         // The conversation or subagent Antigravity names on the call, else the one hooks last reported.
         sessionOf: ({ _meta }) => (typeof _meta?.[CONVERSATION_ID_META] === 'string' && _meta[CONVERSATION_ID_META]
           ? _meta[CONVERSATION_ID_META] : current),

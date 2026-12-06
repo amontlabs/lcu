@@ -1,4 +1,4 @@
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { runInNewContext } from 'node:vm';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
@@ -57,8 +57,12 @@ const jsInputSchema = process.env.LCU_FIXTURE_JS_ONE_OF ? {
     { type: 'object', properties: SUMMARY_FORM, required: ['completion_summary'], additionalProperties: false },
   ],
 } : { type: 'object', properties: { code: { type: 'string' } }, required: ['code'], additionalProperties: false };
+// LCU_FIXTURE_TASK_COMPLETION: a file whose text ends the `js` description, read at start as @oai/cua-repl reads
+// its task-completion section from the app.
+const jsDescription = ['Original JS description.', ...(process.env.LCU_FIXTURE_TASK_COMPLETION
+  ? [readFileSync(process.env.LCU_FIXTURE_TASK_COMPLETION, 'utf8').trimEnd()] : [])].join('\n\n');
 server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [
-  { name: 'js', description: process.env.LCU_FIXTURE_JS_DESCRIPTION ?? 'Original JS description.', inputSchema: jsInputSchema },
+  { name: 'js', description: jsDescription, inputSchema: jsInputSchema },
   { name: 'js_reset', description: 'Original reset description.', inputSchema: {
     type: 'object', properties: {}, additionalProperties: false,
   } },

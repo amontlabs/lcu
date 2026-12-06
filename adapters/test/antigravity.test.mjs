@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,24 +9,26 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { ElicitRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import {
-  antigravityToolDescriptor,
   approvalHint,
   CONVERSATION_ID_META,
   controlDirectory,
   INSTRUCTIONS_HEADER,
   launcherOf,
   runAntigravityHook,
-  selectedTaskCompletionSections,
   stopEventOf,
 } from '../antigravity.mjs';
+import { releaseTree } from './release-tree.mjs';
 
 // Antigravity setup refuses Windows for now: the relay and its hooks meet on a Unix socket.
 const unix = { skip: process.platform === 'win32' && 'Antigravity is not supported on Windows' };
 const relay = fileURLToPath(new URL('../antigravity.mjs', import.meta.url));
 const fixture = fileURLToPath(new URL('./mcp-fixture.mjs', import.meta.url));
 
-/** The relay as Antigravity runs it: a child of this process, which also runs the hooks. */
-async function withRelay(run, { elicitation, onElicit, extraEnv = {} } = {}) {
+/**
+ * The relay as Antigravity runs it: a child of this process, which also runs the hooks. `command` is the original
+ * server the relay starts.
+ */
+async function withRelay(run, { elicitation, onElicit, extraEnv = {}, command = [process.execPath, fixture] } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'lcu-antigravity-'));
   const control = join(directory, 'control');
   const log = join(directory, 'fixture.jsonl');
@@ -36,7 +38,7 @@ async function withRelay(run, { elicitation, onElicit, extraEnv = {} } = {}) {
     ...extraEnv,
   };
   const transport = new StdioClientTransport({
-    command: process.execPath, args: [relay, process.execPath, fixture], env, stderr: 'pipe',
+    command: process.execPath, args: [relay, ...command], env, stderr: 'pipe',
   });
   const capabilities = elicitation ? { elicitation } : {};
   const client = new Client({ name: 'antigravity-client', version: '1.0.0' }, { capabilities });
@@ -310,138 +312,67 @@ test('the hook always prints valid JSON `{}` and never fails without a relay, wi
   assert.equal(controlDirectory({ env: { HOME: `/home/${'a'.repeat(60)}` }, temporary: '/tmp', uid: 501 }), '/tmp/lcu-antigravity-501');
 });
 
-test('antigravityToolDescriptor strips ::browser-complete sections via exact files or structural fallback', () => {
-  const plainSchema = { type: 'object', properties: { code: { type: 'string' } }, required: ['code'] };
-  const plain = { name: 'js', description: 'Core tool guide.\n\nSecond paragraph.', inputSchema: plainSchema };
-  assert.equal(antigravityToolDescriptor(plain), plain);
+// Synthetic sections shaped like @oai/cua-repl's task-completion files; no upstream text.
+const SECTION = 'Completion rule.\n\nEmit ::browser-complete{title="done"} before replying.';
 
-  // Never touches non-`js` tools, even if their description contains the marker token.
-  const reset = { name: 'js_reset', description: 'Reset guide.\n\nMention ::browser-complete{title="x"}.', inputSchema: { type: 'object' } };
-  assert.equal(antigravityToolDescriptor(reset), reset);
+/** Diagnostic log records the relay wrote under `directory`. */
+const diagnosticRecords = directory => existsSync(directory) ? readdirSync(directory).flatMap(name =>
+  readFileSync(join(directory, name), 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line))) : [];
+const descriptionEvents = directory => diagnosticRecords(directory)
+  .filter(entry => entry.event.startsWith('tool_description'))
+  .map(({ event, tool, reason, before, after }) => ({ event, tool, reason, before, after }));
 
-  // Exact file-backed match: strips trailing or middle section with arbitrary wording, ignores files without the marker.
-  const base = 'Core guide.\n\n## Audio\n\nAudio details.';
-  const exactSection = 'Custom upstream completion header.\n\nEmit ::browser-complete{title="done"} before replying.\n\nClosing line.';
-  const trailing = { name: 'js', description: `${base}\n\n${exactSection}`, inputSchema: plainSchema };
-  assert.equal(
-    antigravityToolDescriptor(trailing, { taskCompletionSections: ['Core guide.', `${exactSection}\n`] }).description,
-    base,
-  );
-  const middle = { name: 'js', description: `${base}\n\n${exactSection}\n\n## Later section\n\nKeep this.`, inputSchema: plainSchema };
-  assert.equal(
-    antigravityToolDescriptor(middle, { taskCompletionSections: [exactSection] }).description,
-    `${base}\n\n## Later section\n\nKeep this.`,
-  );
-
-  // Structural fallback (no app files): drops the browser-activity commentary block while preserving earlier/later headings
-  // and ignoring `#` comments inside fenced code blocks.
-  const fencedBlock = [
-    'Calls start a browser activity until completion commentary is emitted.',
-    '```sh\n# not a heading\n\n# still inside fence\n```',
-    'Emit `::browser-complete{title="ok"}` as commentary.',
-    '| Next | Order |\n| --- | --- |\n| Other | Emit completion |',
-    'Trailing note referencing the table.',
-  ].join('\n\n');
-  const withLaterHeading = {
-    name: 'js',
-    description: `${base}\n\n${fencedBlock}\n\n## Preserved\n\nStay here.`,
-    inputSchema: plainSchema,
-  };
-  assert.equal(antigravityToolDescriptor(withLaterHeading).description, `${base}\n\n## Preserved\n\nStay here.`);
-  assert.equal(antigravityToolDescriptor({ ...withLaterHeading, description: `${base}\n\n${fencedBlock}` }).description, base);
-
-  // Unanchored marker: drops only the paragraph containing `::browser-complete`.
-  const unanchored = {
-    name: 'js',
-    description: 'First paragraph.\n\nUse ::browser-complete{title="ok"} here.\n\nThird paragraph.',
-    inputSchema: plainSchema,
-  };
-  assert.equal(antigravityToolDescriptor(unanchored).description, 'First paragraph.\n\nThird paragraph.');
-
-  // Never produces an empty description when the entire text is the completion block.
-  const onlyMarker = { name: 'js', description: exactSection, inputSchema: plainSchema };
-  assert.equal(antigravityToolDescriptor(onlyMarker, { taskCompletionSections: [exactSection] }), onlyMarker);
-
-  // Composes with top-level `oneOf` flattening.
-  const oneOfWithMarker = {
-    name: 'js',
-    description: `${base}\n\n${exactSection}`,
-    inputSchema: {
-      type: 'object',
-      additionalProperties: false,
-      properties: { code: { type: 'string' }, summary: { type: 'string' } },
-      oneOf: [
-        { type: 'object', properties: { code: { type: 'string' } }, required: ['code'], additionalProperties: false },
-        { type: 'object', properties: { summary: { type: 'string' } }, required: ['summary'], additionalProperties: false },
-      ],
-    },
-  };
-  const adapted = antigravityToolDescriptor(oneOfWithMarker, { taskCompletionSections: [exactSection] });
-  assert.equal(adapted.description, base);
-  assert.equal('oneOf' in adapted.inputSchema, false);
-  assert.deepEqual(Object.keys(adapted.inputSchema.properties).sort(), ['code', 'summary']);
-});
-
-test('selectedTaskCompletionSections reads verified macOS/Linux app files and fails closed on outside links', unix, () => {
-  const root = mkdtempSync(join(tmpdir(), 'lcu-ag-sections-'));
+test('Antigravity relay lists js without the selected app\'s exact task-completion section over MCP', unix, async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'lcu-ag-strip-'));
+  const logs = join(directory, 'logs');
   try {
-    const outside = join(root, 'outside.md');
-    writeFileSync(outside, 'Escaped ::browser-complete{title="bad"}\n');
-
-    for (const [platform, resourceParts] of [['darwin', ['Contents', 'Resources']], ['linux', ['resources']]]) {
-      const release = join(root, `release-${platform}`);
-      const app = join(root, `app-${platform}`);
-      const instructions = join(app, ...resourceParts, 'cua_node/lib/node_modules/@oai/cua-repl/instructions');
-      mkdirSync(join(release, 'bin'), { recursive: true });
-      mkdirSync(join(release, 'lcu'), { recursive: true });
-      mkdirSync(instructions, { recursive: true });
-      const launcher = join(release, 'bin/lcu');
-      writeFileSync(launcher, '#!/bin/sh\nexit 0\n');
-      chmodSync(launcher, 0o755);
-      writeFileSync(join(release, 'lcu/runtime.mjs'), '// runtime\n');
-      symlinkSync(app, join(release, 'app'));
-      writeFileSync(join(release, 'installation.json'), JSON.stringify({ platform, app }));
-      writeFileSync(join(instructions, 'task-completion.md'), 'Short ::browser-complete{title="a"}\n');
-      writeFileSync(join(instructions, 'task-completion-dot.md'), 'Longer dot ::browser-complete{title="b"}\n\nMore.\n');
-
-      const sections = selectedTaskCompletionSections([launcher, '--chrome']);
-      assert.deepEqual(sections, [
-        'Longer dot ::browser-complete{title="b"}\n\nMore.',
-        'Short ::browser-complete{title="a"}',
-      ]);
-
-      // Files without the marker and symlinks escaping the app root are ignored.
-      writeFileSync(join(instructions, 'task-completion.md'), 'No marker here.\n');
-      rmSync(join(instructions, 'task-completion-dot.md'));
-      symlinkSync(outside, join(instructions, 'task-completion-dot.md'));
-      assert.deepEqual(selectedTaskCompletionSections([launcher]), []);
-
-      // Mismatched `app` symlink fails closed.
-      const otherApp = join(root, `other-${platform}`);
-      mkdirSync(otherApp, { recursive: true });
-      writeFileSync(join(release, 'installation.json'), JSON.stringify({ platform, app: otherApp }));
-      assert.deepEqual(selectedTaskCompletionSections([launcher]), []);
-    }
-
-    assert.deepEqual(selectedTaskCompletionSections(['/nonexistent/lcu']), []);
-    assert.deepEqual(selectedTaskCompletionSections([]), []);
+    const { launcher, instructions } = releaseTree(directory, { server: fixture, files: {
+      'task-completion.md': `${SECTION}\n`, 'task-completion-dot.md': 'Other ::browser-complete{title="dot"}\n',
+    } });
+    await withRelay(async ({ client }) => {
+      const { tools } = await client.listTools();
+      assert.deepEqual(tools.map(tool => tool.name), ['js', 'js_reset']);
+      assert.equal(tools[0].description, 'Original JS description.');
+      assert.equal('oneOf' in tools[0].inputSchema, false);
+      assert.equal(tools[1].description, 'Original reset description.');
+      // Stripped once, when the original server started; listing again reads nothing and logs nothing.
+      await client.listTools();
+      assert.deepEqual(descriptionEvents(logs), [{ event: 'tool_description_adapted', tool: 'js',
+        reason: 'browser_complete', before: Buffer.byteLength(`Original JS description.\n\n${SECTION}`),
+        after: Buffer.byteLength('Original JS description.') }]);
+      const written = readdirSync(logs).map(name => readFileSync(join(logs, name), 'utf8')).join('');
+      assert.equal(written.includes('Completion rule'), false);
+      assert.equal(written.includes('Original JS description'), false);
+    }, { command: [launcher], extraEnv: {
+      LCU_FIXTURE_TASK_COMPLETION: join(instructions, 'task-completion.md'), LCU_FIXTURE_JS_ONE_OF: '1',
+      LCU_DIAGNOSTIC_LOG: '1', LCU_LOG_DIR: logs,
+    } });
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    rmSync(directory, { recursive: true, force: true });
   }
 });
 
-test('Antigravity relay strips ::browser-complete guidance from listed js tool description over MCP', unix, async () => {
-  const description = [
-    'Synthetic JS guide.',
-    'Each call starts a browser activity until you emit completion commentary.',
-    'Emit `::browser-complete{title="headline"}` before any non-CUA tool.',
-    'Follow that rule for every open activity.',
-  ].join('\n\n');
-  await withRelay(async ({ client }) => {
-    const { tools } = await client.listTools();
-    assert.equal(tools[0].name, 'js');
-    assert.equal(tools[0].description, 'Synthetic JS guide.');
-    assert.equal(tools[0].description.includes('::browser-complete'), false);
-    assert.equal('oneOf' in tools[0].inputSchema, false);
-  }, { extraEnv: { LCU_FIXTURE_JS_DESCRIPTION: description, LCU_FIXTURE_JS_ONE_OF: '1' } });
+test('Antigravity relay keeps the original js description when no exact section matches over MCP', unix, async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'lcu-ag-keep-'));
+  try {
+    const served = join(directory, 'served.md');
+    writeFileSync(served, `${SECTION}\n`);
+    const { launcher } = releaseTree(directory, { server: fixture, files: {
+      'task-completion.md': `${SECTION.replace('before', 'after')}\n`,
+    } });
+    for (const [name, command, reason] of [
+      ['release', [launcher], 'task_completion_mismatch'],
+      ['other', [process.execPath, fixture], 'task_completion_unavailable'],
+    ]) {
+      const logs = join(directory, `logs-${name}`);
+      await withRelay(async ({ client }) => {
+        const { tools } = await client.listTools();
+        assert.equal(tools[0].description, `Original JS description.\n\n${SECTION}`);
+        assert.deepEqual(descriptionEvents(logs), [{ event: 'tool_description_unchanged', tool: 'js', reason,
+          before: undefined, after: undefined }]);
+      }, { command, extraEnv: { LCU_FIXTURE_TASK_COMPLETION: served, LCU_DIAGNOSTIC_LOG: '1', LCU_LOG_DIR: logs } });
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });

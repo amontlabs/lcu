@@ -13,6 +13,7 @@ import {
   APP_UPDATED_RESTART_TEXT, createAppUpdateRestart, createCuaClient, NATIVE_PIPE_FAILURE, nativePipeFailed,
   selectedAppBuild,
 } from '../client.mjs';
+import { releaseTree } from './release-tree.mjs';
 
 const fixture = fileURLToPath(new URL('./app-update-fixture.mjs', import.meta.url));
 const claudeRelay = fileURLToPath(new URL('../claude.mjs', import.meta.url));
@@ -193,6 +194,41 @@ test('shared client: an app update restarts the original server once and asks th
     assert.ok(log.events.some(entry => entry.event === 'upstream_restart' && entry.outcome === 'ok' &&
       entry.cause === 'app_updated'));
     assert.ok(log.events.some(entry => entry.event === 'upstream_close' && entry.cause === 'app_updated'));
+  } finally {
+    await bridge.close();
+    space.remove();
+  }
+});
+
+test('shared client: each original server lists js without the task-completion section of the app it started from',
+  { skip: process.platform === 'win32' }, async () => {
+  const space = workspace();
+  const log = captureLog();
+  // Synthetic sections shaped like @oai/cua-repl's task-completion files; no upstream text.
+  const { launcher, instructions } = releaseTree(space.directory, { server: fixture, files: {
+    'task-completion.md': 'Old ::browser-complete{title="a"}\n',
+  } });
+  const file = join(instructions, 'task-completion.md');
+  const bridge = createCuaClient({
+    command: [launcher], stripBrowserComplete: true, log,
+    env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: space.directory, LCU_FIXTURE_LOG: space.logPath,
+      LCU_FIXTURE_TASK_COMPLETION: file },
+    appBuild: () => readFileSync(space.build, 'utf8'),
+  });
+  const described = () => log.events.filter(entry => entry.event.startsWith('tool_description'))
+    .map(entry => entry.event);
+  try {
+    await bridge.connect();
+    assert.equal(bridge.publicTools()[0].description, 'Original JS.');
+    // The app updates in place: the running server keeps the text it started with, and so do its tools.
+    writeFileSync(file, 'New ::browser-complete{title="b"}\n');
+    space.setBuild('build-2');
+    assert.equal(bridge.publicTools()[0].description, 'Original JS.');
+    assert.equal(text(await bridge.call('js', { code: 'pipe-failure' }, turn)), APP_UPDATED_RESTART_TEXT);
+    // The fresh server starts from the updated app, whose section is read again as it starts.
+    assert.equal(space.starts().length, 2);
+    assert.equal(bridge.publicTools()[0].description, 'Original JS.');
+    assert.deepEqual(described(), ['tool_description_adapted', 'tool_description_adapted']);
   } finally {
     await bridge.close();
     space.remove();

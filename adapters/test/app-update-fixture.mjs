@@ -1,6 +1,6 @@
 // A stand-in original CUA server for the app-update restart tests: each process logs its start and calls, and
 // `js` codes reproduce the original Sky client's native pipe startup failure.
-import { appendFileSync, existsSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
@@ -17,8 +17,12 @@ if (process.env.LCU_FIXTURE_FAIL_START && existsSync(process.env.LCU_FIXTURE_FAI
 const server = new Server({ name: 'original-cua-app-update-fixture', version: '1' }, {
   capabilities: { tools: {} }, instructions: 'Original app-update fixture instructions.',
 });
+// LCU_FIXTURE_TASK_COMPLETION: a file whose text ends the `js` description, read at start as @oai/cua-repl reads
+// its task-completion section from the app.
+const jsDescription = ['Original JS.', ...(process.env.LCU_FIXTURE_TASK_COMPLETION
+  ? [readFileSync(process.env.LCU_FIXTURE_TASK_COMPLETION, 'utf8').trimEnd()] : [])].join('\n\n');
 server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [
-  { name: 'js', description: 'Original JS.', inputSchema: {
+  { name: 'js', description: jsDescription, inputSchema: {
     type: 'object', properties: { code: { type: 'string' } }, required: ['code'],
   } },
   { name: 'js_reset', description: 'Original reset.', inputSchema: { type: 'object', properties: {} } },
