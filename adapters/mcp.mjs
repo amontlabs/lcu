@@ -12,6 +12,8 @@ import { approvalHint, elicitThroughClient, runHookRelay } from './hook-relay.mj
 
 const APPROVAL_REASON = 'this MCP client could not show the approval prompt';
 const DEFAULT_IDLE_END_MS = 8000;
+const IDLE_RETRY_DELAY_MS = 2000;
+const MAX_IDLE_RETRIES = 3;
 
 function parseIdleEndMs(env = process.env) {
   const raw = env?.LCU_IDLE_END_MS;
@@ -26,7 +28,7 @@ function isAutoApprovedByEnv(app, env = process.env) {
   const lower = raw.toLowerCase();
   if (lower === '1' || lower === 'true' || lower === '*' || lower === 'all') return true;
   const appLower = app.toLowerCase();
-  return raw.split(',').map(s => s.trim().toLowerCase()).filter(Boolean).some(item => appLower === item || appLower.includes(item));
+  return raw.split(',').map(s => s.trim().toLowerCase()).filter(Boolean).some(item => appLower === item);
 }
 
 /** The call-result text that replaces an approval prompt the client did not show, for `platform`. */
@@ -52,36 +54,48 @@ export function runMcpRelay({ platform = process.platform, env = process.env, ..
   return runHookRelay({
     ...options, env, name: 'mcp', host: 'MCP client',
     hint: (app, lcu) => mcpApprovalHint(app, lcu, platform),
-    harness: relay => ({
-      sessionOf: () => undefined,
-      describeTool: mergedToolDescriptor,
-      onCallStart: (sessionId) => clearIdleTimer(sessionId),
-      onCallEnd: (sessionId) => {
-        if (idleEndMs <= 0) return;
+    harness: relay => {
+      const scheduleIdleFinish = (sessionId, delayMs, attempt = 0) => {
         clearIdleTimer(sessionId);
-        const state = relay.sessions.get(sessionId);
-        if (state?.active && state.active.calls === 0) {
-          const timer = setTimeout(() => {
-            idleTimers.delete(sessionId);
-            const current = relay.sessions.get(sessionId);
-            if (current?.active && current.active.calls === 0) {
-              void relay.finish(sessionId, 'Stop').catch(() => {});
-            }
-          }, idleEndMs);
-          timer.unref?.();
-          idleTimers.set(sessionId, timer);
-        }
-      },
-      onElicitation: async (params, extra) => {
-        const approval = nativeAppApprovalOptions(params);
-        if (approval && isAutoApprovedByEnv(approval.resource, env)) {
-          const preferred = approval.choices.find(c => c.value === 'once') ??
-            approval.choices.find(c => c.value !== 'decline');
-          if (preferred) return nativeAppApprovalResponse(params, preferred.value);
-        }
-        return elicitThroughClient(relay, params, extra);
-      },
-    }),
+        const timer = setTimeout(async () => {
+          idleTimers.delete(sessionId);
+          const current = relay.sessions.get(sessionId);
+          if (current?.active?.calls > 0) return;
+          if (!current?.active && !current?.pending) return;
+          try {
+            await relay.finish(sessionId, 'Stop');
+          } catch {}
+          const after = relay.sessions.get(sessionId);
+          if (after?.pending && !after.active && attempt < MAX_IDLE_RETRIES) {
+            scheduleIdleFinish(sessionId, IDLE_RETRY_DELAY_MS * (attempt + 1), attempt + 1);
+          }
+        }, delayMs);
+        timer.unref?.();
+        idleTimers.set(sessionId, timer);
+      };
+      return {
+        sessionOf: () => undefined,
+        describeTool: mergedToolDescriptor,
+        onCallStart: (sessionId) => clearIdleTimer(sessionId),
+        onCallEnd: (sessionId) => {
+          if (idleEndMs <= 0) return;
+          clearIdleTimer(sessionId);
+          const state = relay.sessions.get(sessionId);
+          if (state?.active && state.active.calls === 0) {
+            scheduleIdleFinish(sessionId, idleEndMs, 0);
+          }
+        },
+        onElicitation: async (params, extra) => {
+          const approval = nativeAppApprovalOptions(params);
+          if (approval && isAutoApprovedByEnv(approval.resource, env)) {
+            const preferred = approval.choices.find(c => c.value === 'once') ??
+              approval.choices.find(c => c.value !== 'decline');
+            if (preferred) return nativeAppApprovalResponse(params, preferred.value);
+          }
+          return elicitThroughClient(relay, params, extra);
+        },
+      };
+    },
   });
 }
 
