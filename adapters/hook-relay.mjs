@@ -278,6 +278,7 @@ export async function runHookRelay({
       const approvals = new Set();
       turn.calls++;
       inFlight.add(approvals);
+      harness.onCallStart?.(sessionId);
       try {
         const result = await persistAudioContent(await client.call(tool, args, {
           sessionId, turnId: turn.turnId, toolCallId: randomUUID(), signal: extra.signal,
@@ -297,6 +298,7 @@ export async function runHookRelay({
       } finally {
         inFlight.delete(approvals);
         turn.calls--;
+        harness.onCallEnd?.(sessionId);
       }
     });
     server.onclose = () => { void close(); };

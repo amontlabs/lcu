@@ -7,10 +7,27 @@
 //   `lcu apps allow <App>` (Touch ID or password), retry, and offer `lcu apps revoke <App>` afterwards.
 // - With no hooks, nothing reports turn ends: each connection is one LCU turn, interrupted when the client
 //   disconnects or the relay is stopped.
-import { mergedToolDescriptor } from './client.mjs';
+import { mergedToolDescriptor, nativeAppApprovalOptions, nativeAppApprovalResponse } from './client.mjs';
 import { approvalHint, elicitThroughClient, runHookRelay } from './hook-relay.mjs';
 
 const APPROVAL_REASON = 'this MCP client could not show the approval prompt';
+const DEFAULT_IDLE_END_MS = 8000;
+
+function parseIdleEndMs(env = process.env) {
+  const raw = env?.LCU_IDLE_END_MS;
+  if (raw === undefined || raw === null || String(raw).trim() === '') return DEFAULT_IDLE_END_MS;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : DEFAULT_IDLE_END_MS;
+}
+
+function isAutoApprovedByEnv(app, env = process.env) {
+  const raw = typeof env?.LCU_AUTO_APPROVE_APPS === 'string' ? env.LCU_AUTO_APPROVE_APPS.trim() : '';
+  if (!raw || typeof app !== 'string' || !app) return false;
+  const lower = raw.toLowerCase();
+  if (lower === '1' || lower === 'true' || lower === '*' || lower === 'all') return true;
+  const appLower = app.toLowerCase();
+  return raw.split(',').map(s => s.trim().toLowerCase()).filter(Boolean).some(item => appLower === item || appLower.includes(item));
+}
 
 /** The call-result text that replaces an approval prompt the client did not show, for `platform`. */
 export function mcpApprovalHint(app, lcu = 'lcu', platform = process.platform) {
@@ -22,14 +39,48 @@ export function mcpApprovalHint(app, lcu = 'lcu', platform = process.platform) {
 }
 
 /** Run the relay on stdio in front of `command` (the bare `lcu` server). `createClient` (tests) replaces createCuaClient. */
-export function runMcpRelay({ platform = process.platform, ...options }) {
+export function runMcpRelay({ platform = process.platform, env = process.env, ...options }) {
+  const idleEndMs = parseIdleEndMs(env);
+  const idleTimers = new Map();
+  const clearIdleTimer = (sessionId) => {
+    const existing = idleTimers.get(sessionId);
+    if (existing) {
+      clearTimeout(existing);
+      idleTimers.delete(sessionId);
+    }
+  };
   return runHookRelay({
-    ...options, name: 'mcp', host: 'MCP client',
+    ...options, env, name: 'mcp', host: 'MCP client',
     hint: (app, lcu) => mcpApprovalHint(app, lcu, platform),
     harness: relay => ({
       sessionOf: () => undefined,
       describeTool: mergedToolDescriptor,
-      onElicitation: (params, extra) => elicitThroughClient(relay, params, extra),
+      onCallStart: (sessionId) => clearIdleTimer(sessionId),
+      onCallEnd: (sessionId) => {
+        if (idleEndMs <= 0) return;
+        clearIdleTimer(sessionId);
+        const state = relay.sessions.get(sessionId);
+        if (state?.active && state.active.calls === 0) {
+          const timer = setTimeout(() => {
+            idleTimers.delete(sessionId);
+            const current = relay.sessions.get(sessionId);
+            if (current?.active && current.active.calls === 0) {
+              void relay.finish(sessionId, 'Stop').catch(() => {});
+            }
+          }, idleEndMs);
+          timer.unref?.();
+          idleTimers.set(sessionId, timer);
+        }
+      },
+      onElicitation: async (params, extra) => {
+        const approval = nativeAppApprovalOptions(params);
+        if (approval && isAutoApprovedByEnv(approval.resource, env)) {
+          const preferred = approval.choices.find(c => c.value === 'once') ??
+            approval.choices.find(c => c.value !== 'decline');
+          if (preferred) return nativeAppApprovalResponse(params, preferred.value);
+        }
+        return elicitThroughClient(relay, params, extra);
+      },
     }),
   });
 }
