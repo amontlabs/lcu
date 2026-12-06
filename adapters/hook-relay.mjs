@@ -109,7 +109,9 @@ export async function elicitThroughClient(relay, params, { signal } = {}) {
  * - `onElicitation(params, extra)`: answers an elicitation of the original runtime;
  * - `sessionOf(callParams)`: the session a tool call belongs to, or undefined for the relay's fallback;
  * - `turnIdOf()`: an active ID supplied by a host with numbered prompt hooks (optional);
- * - `describeTool(tool)`: the descriptor listed for an original public tool (optional).
+ * - `describeTool(tool)`: the descriptor listed for an original public tool (optional);
+ * - `onCallStart(sessionId)` / `onCallEnd(sessionId)`: notified around each accepted tool call once its turn is open (optional);
+ * - `onClose()`: notified when the relay begins shutting down (optional).
  * Resolves to `{server, socketPath, sessions, close, done}`; `done` settles once the relay has closed.
  * `relay` holds `client`, `server` (once connected), `sessions`, `fallback` (the session id used before any hook
  * names one), and `stateOf`, `finish`, `noteApproval`.
@@ -242,6 +244,7 @@ export async function runHookRelay({
   let closed;
   const done = new Promise(resolve => { closed = resolve; });
   const close = () => shutdown ??= (async () => {
+    harness.onClose?.();
     if (control) {
       control.close();
       rmSync(socketPath, { force: true });

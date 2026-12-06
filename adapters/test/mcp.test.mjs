@@ -9,7 +9,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { ElicitRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { UNSHOWN_ANSWER_MS } from '../hook-relay.mjs';
-import { mcpApprovalHint } from '../mcp.mjs';
+import { MAX_IDLE_END_MS, mcpApprovalHint, parseIdleEndMs } from '../mcp.mjs';
 import { isolatedEnv } from './isolated-env.mjs';
 
 const ADAPTERS = fileURLToPath(new URL('..', import.meta.url));
@@ -37,7 +37,9 @@ function release(t) {
   });
   return {
     root, env,
-    async open({ args = [], onElicit, capabilities = onElicit ? { elicitation: { form: {} } } : {}, platform } = {}) {
+    async open({
+      args = [], onElicit, capabilities = onElicit ? { elicitation: { form: {} } } : {}, platform, extraEnv = {},
+    } = {}) {
       const script = platform
         ? `import { runMcpRelay } from ${JSON.stringify(pathToFileURL(join(ADAPTERS, 'mcp.mjs')).href)};
            await runMcpRelay({ command: [${JSON.stringify(join(root, 'bin/lcu'))}], cwd: process.cwd(),
@@ -46,8 +48,8 @@ function release(t) {
            await cli(${JSON.stringify(root)}, ${JSON.stringify(['mcp', ...args])});`;
       const client = new Client({ name: 'plain-mcp-client', version: '1' }, { capabilities });
       if (onElicit) client.setRequestHandler(ElicitRequestSchema, onElicit);
-      await client.connect(new StdioClientTransport({ command: process.execPath, stderr: 'pipe', env,
-        args: ['--input-type=module', '-e', script] }));
+      await client.connect(new StdioClientTransport({ command: process.execPath, stderr: 'pipe',
+        env: { ...env, ...extraEnv }, args: ['--input-type=module', '-e', script] }));
       clients.push(client);
       return client;
     },
@@ -144,4 +146,153 @@ test('lcu mcp refuses other arguments and prints usage for --help', posix, t => 
   const help = run(['mcp', '--help']);
   assert.equal(help.status, 0);
   assert.match(help.stdout, /lcu mcp \[--chrome\] \[--audio\]/);
+});
+
+test('parseIdleEndMs is off by default, warns on invalid values, and clamps huge delays', () => {
+  const warnings = [];
+  const warn = message => warnings.push(message);
+  for (const env of [undefined, {}, { LCU_IDLE_END_MS: '' }, { LCU_IDLE_END_MS: '   ' }, { LCU_IDLE_END_MS: '0' }]) {
+    assert.equal(parseIdleEndMs(env, { warn }), 0, JSON.stringify(env));
+  }
+  assert.deepEqual(warnings, [], 'unset, empty, and 0 disable silently');
+  for (const bad of ['-0', '-10', '0.5', '1e-9', '8s', '8_000', 'abc', 'NaN', 'Infinity', '1e400']) {
+    warnings.length = 0;
+    assert.equal(parseIdleEndMs({ LCU_IDLE_END_MS: bad }, { warn }), 0, bad);
+    assert.equal(warnings.length, 1, `expected warning for ${bad}`);
+  }
+  warnings.length = 0;
+  assert.equal(parseIdleEndMs({ LCU_IDLE_END_MS: '1' }, { warn }), 1);
+  assert.equal(parseIdleEndMs({ LCU_IDLE_END_MS: '100.9' }, { warn }), 100);
+  assert.equal(parseIdleEndMs({ LCU_IDLE_END_MS: ' 8000 ' }, { warn }), 8000);
+  assert.equal(parseIdleEndMs({ LCU_IDLE_END_MS: String(MAX_IDLE_END_MS) }, { warn }), MAX_IDLE_END_MS);
+  assert.equal(parseIdleEndMs({ LCU_IDLE_END_MS: String(MAX_IDLE_END_MS + 1) }, { warn }), MAX_IDLE_END_MS);
+  assert.equal(parseIdleEndMs({ LCU_IDLE_END_MS: '99999999999999' }, { warn }), MAX_IDLE_END_MS);
+  assert.deepEqual(warnings, []);
+});
+
+const waitFor = async (predicate, { timeoutMs = 5_000, stepMs = 25 } = {}) => {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise(resolve => setTimeout(resolve, stepMs));
+  }
+  assert.ok(predicate(), 'condition was not met before timeout');
+};
+
+test('opt-in LCU_IDLE_END_MS ends idle turns with Stop, resets on activity, and waits for overlapping calls', posix, async t => {
+  const r = release(t);
+  const c = await r.open({ extraEnv: { LCU_IDLE_END_MS: '250' } });
+  const first = await js(c, 'one');
+  assert.match(first.content[0].text, /^LCU: Computer Use instructions for this session:/);
+  // A call arriving before the idle delay cancels the timer and stays in the same turn.
+  await new Promise(resolve => setTimeout(resolve, 80));
+  await js(c, 'two');
+  assert.equal(r.calls().some(row => row.name === 'turn_ended'), false);
+
+  // Staying idle past LCU_IDLE_END_MS ends the turn with Stop.
+  await waitFor(() => r.calls().filter(row => row.name === 'turn_ended').length === 1);
+  let calls = r.calls();
+  const turn1 = calls[0].meta['x-codex-turn-metadata'].turn_id;
+  assert.equal(calls[1].meta['x-codex-turn-metadata'].turn_id, turn1);
+  assert.deepEqual([calls[2].args.turn_id, calls[2].args.hook_event_name], [turn1, 'Stop']);
+
+  // The next call opens a fresh turn without repeating session instructions; overlapping calls defer idle finish.
+  const [slow, fast] = await Promise.all([js(c, 'sleep-350'), js(c, 'fast')]);
+  assert.doesNotMatch(text(slow), /Computer Use instructions/);
+  assert.doesNotMatch(text(fast), /Computer Use instructions/);
+  assert.equal(r.calls().filter(row => row.name === 'turn_ended').length, 1, 'idle timer must not fire while a call is in flight');
+
+  await waitFor(() => r.calls().filter(row => row.name === 'turn_ended').length === 2);
+  calls = r.calls();
+  const ended = calls.filter(row => row.name === 'turn_ended');
+  const turn2 = calls.find(row => row.args?.code === 'sleep-350').meta['x-codex-turn-metadata'].turn_id;
+  assert.notEqual(turn2, turn1);
+  assert.equal(calls.find(row => row.args?.code === 'fast').meta['x-codex-turn-metadata'].turn_id, turn2);
+  assert.deepEqual([ended[1].args.turn_id, ended[1].args.hook_event_name], [turn2, 'Stop']);
+
+  // Closing after the turn already ended sends no extra turn_ended.
+  await c.close();
+  await new Promise(resolve => setTimeout(resolve, 150));
+  assert.equal(r.calls().filter(row => row.name === 'turn_ended').length, 2);
+});
+
+test('failed idle cleanup retries bounded times, blocks calls until cleared, and close cancels armed retry timers', posix, async t => {
+  const r = release(t);
+  const mcpUrl = pathToFileURL(join(ADAPTERS, 'mcp.mjs')).href;
+  const openFake = async ({ failCount, idleEndMs, retryDelayMs = 40, keepAliveAfterCloseMs = 0 }) => {
+    const eventsPath = join(r.root, `events-${Math.random().toString(36).slice(2)}.jsonl`);
+    const script = `
+      import { appendFileSync } from 'node:fs';
+      import { runMcpRelay } from ${JSON.stringify(mcpUrl)};
+      let failed = 0;
+      const log = entry => appendFileSync(${JSON.stringify(eventsPath)}, JSON.stringify(entry) + '\\n');
+      const relay = await runMcpRelay({
+        command: [${JSON.stringify(join(r.root, 'bin/lcu'))}],
+        cwd: process.cwd(),
+        env: { ...process.env, LCU_IDLE_END_MS: ${JSON.stringify(String(idleEndMs))} },
+        idleRetryDelayMs: ${JSON.stringify(retryDelayMs)},
+        createClient: () => ({
+          instructions: 'Guide.',
+          connect: async () => {},
+          publicTools: () => [{ name: 'js', description: 'JS', inputSchema: { type: 'object', properties: {} } }],
+          call: async (name, args, meta) => ({ content: [{ type: 'text', text: meta.turnId }] }),
+          turnEnded: async (entry) => {
+            log(entry);
+            if (failed < ${JSON.stringify(failCount)}) {
+              failed++;
+              throw new Error('transient cleanup error');
+            }
+          },
+          close: async () => {},
+        }),
+      });
+      if (${JSON.stringify(keepAliveAfterCloseMs)} > 0) {
+        relay.done.then(() => { setTimeout(() => {}, ${JSON.stringify(keepAliveAfterCloseMs)}); });
+      }
+    `;
+    const client = new Client({ name: 'fake-mcp-client', version: '1' }, {});
+    await client.connect(new StdioClientTransport({
+      command: process.execPath, stderr: 'pipe', env: r.env, args: ['--input-type=module', '-e', script],
+    }));
+    t.after(() => client.close().catch(() => {}));
+    const events = () => {
+      try { return readFileSync(eventsPath, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse); }
+      catch { return []; }
+    };
+    return { client, events };
+  };
+
+  // Fails twice: initial idle Stop fails (1), a call arriving while pending retries and fails (2) with a refusal,
+  // then the armed retry timer succeeds (3) and the next call opens a fresh turn.
+  const transient = await openFake({ failCount: 2, idleEndMs: 40, retryDelayMs: 120 });
+  const first = await js(transient.client, 'x');
+  const turn1 = first.content.at(-1).text;
+  await waitFor(() => transient.events().length === 1);
+  await assert.rejects(() => js(transient.client, 'blocked'), /still finishing the previous turn/);
+  assert.equal(transient.events().length, 2);
+  await waitFor(() => transient.events().length === 3);
+  const resumed = await js(transient.client, 'after-recovery');
+  const turn2 = resumed.content.at(-1).text;
+  assert.notEqual(turn2, turn1);
+  const firstTurnEvents = transient.events().filter(e => e.turnId === turn1);
+  assert.equal(firstTurnEvents.length, 3);
+  assert.deepEqual(firstTurnEvents.map(e => e.event), ['Stop', 'Stop', 'Stop']);
+  await transient.client.close();
+
+  // Persistent failure stops after 1 initial attempt + 3 retries (4 total).
+  const persistent = await openFake({ failCount: 99, idleEndMs: 40, retryDelayMs: 25 });
+  await js(persistent.client, 'y');
+  await waitFor(() => persistent.events().length === 4);
+  await new Promise(resolve => setTimeout(resolve, 250));
+  assert.equal(persistent.events().length, 4);
+  await persistent.client.close();
+
+  // Close cancels an armed retry timer even when close cleanup also fails and the process stays alive past its delay.
+  const closing = await openFake({ failCount: 99, idleEndMs: 30, retryDelayMs: 100, keepAliveAfterCloseMs: 350 });
+  await js(closing.client, 'z');
+  await waitFor(() => closing.events().length === 1);
+  await closing.client.close();
+  await waitFor(() => closing.events().length === 2);
+  await new Promise(resolve => setTimeout(resolve, 250));
+  assert.equal(closing.events().length, 2, 'armed retry timer must not fire after relay close');
 });
