@@ -107,7 +107,8 @@ test('Pi keeps one original CUA turn across model rounds and cleans up after age
   }
 });
 
-test('Pi lists js without the selected app\'s exact task-completion section (#107)', async () => {
+test('Pi lists js without the selected app\'s exact task-completion section (#107)',
+  { skip: process.platform === 'win32' && 'the release launcher is a POSIX script' }, async () => {
   const directory = mkdtempSync(join(tmpdir(), 'lcu-pi-strip-'));
   const sectionFile = join(directory, 'task-completion.md');
   writeFileSync(sectionFile, `${SECTION}\n`);
