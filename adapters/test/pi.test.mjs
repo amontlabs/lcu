@@ -107,18 +107,15 @@ test('Pi keeps one original CUA turn across model rounds and cleans up after age
   }
 });
 
-test('Pi lists js without the selected app\'s exact task-completion section (#107)',
+test('Pi lists js without the selected app\'s exact task-completion section',
   { skip: process.platform === 'win32' && 'the release launcher is a POSIX script' }, async () => {
   const directory = mkdtempSync(join(tmpdir(), 'lcu-pi-strip-'));
-  const sectionFile = join(directory, 'task-completion.md');
-  writeFileSync(sectionFile, `${SECTION}\n`);
-  const { launcher } = releaseTree(directory, { server: fixture, files: { 'task-completion.md': `${SECTION}\n` } });
+  const { launcher, instructions } = releaseTree(directory, { server: fixture,
+    files: { 'task-completion.md': `${SECTION}\n` } });
   const oldCommand = process.env.LCU_MCP_COMMAND;
   const oldSection = process.env.LCU_FIXTURE_TASK_COMPLETION;
-  const oldLog = process.env.LCU_FIXTURE_LOG;
   process.env.LCU_MCP_COMMAND = JSON.stringify([launcher]);
-  process.env.LCU_FIXTURE_TASK_COMPLETION = sectionFile;
-  process.env.LCU_FIXTURE_LOG = join(directory, 'mcp.jsonl');
+  process.env.LCU_FIXTURE_TASK_COMPLETION = join(instructions, 'task-completion.md');
   const handlers = new Map();
   const tools = new Map();
   const pi = {
@@ -134,14 +131,13 @@ test('Pi lists js without the selected app\'s exact task-completion section (#10
       { systemPrompt: 'Pi base prompt', systemPromptOptions: { appendSystemPrompt: '' } }, ctx);
     assert.deepEqual([...tools.keys()], ['js', 'js_reset']);
     assert.equal(tools.get('js').description, 'Original JS description.');
+    assert.equal(tools.get('js_reset').description, 'Original reset description.');
   } finally {
     await handlers.get('session_shutdown')?.();
     if (oldCommand === undefined) delete process.env.LCU_MCP_COMMAND;
     else process.env.LCU_MCP_COMMAND = oldCommand;
     if (oldSection === undefined) delete process.env.LCU_FIXTURE_TASK_COMPLETION;
     else process.env.LCU_FIXTURE_TASK_COMPLETION = oldSection;
-    if (oldLog === undefined) delete process.env.LCU_FIXTURE_LOG;
-    else process.env.LCU_FIXTURE_LOG = oldLog;
     rmSync(directory, { recursive: true, force: true });
   }
 });
