@@ -5,8 +5,12 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import piExtension from '../pi/index.ts';
+import { releaseTree } from './release-tree.mjs';
 
 const fixture = fileURLToPath(new URL('./mcp-fixture.mjs', import.meta.url));
+
+// Synthetic section shaped like @oai/cua-repl's task-completion files; no upstream text.
+const SECTION = 'Completion rule.\n\nEmit ::browser-complete{title="done"} before replying.';
 
 async function waitForFileMatch(path, predicate, timeoutMs = 5_000) {
   const deadline = Date.now() + timeoutMs;
@@ -97,6 +101,44 @@ test('Pi keeps one original CUA turn across model rounds and cleans up after age
     if (audioDirectory) rmSync(audioDirectory, { recursive: true, force: true });
     if (oldCommand === undefined) delete process.env.LCU_MCP_COMMAND;
     else process.env.LCU_MCP_COMMAND = oldCommand;
+    if (oldLog === undefined) delete process.env.LCU_FIXTURE_LOG;
+    else process.env.LCU_FIXTURE_LOG = oldLog;
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('Pi lists js without the selected app\'s exact task-completion section (#107)', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'lcu-pi-strip-'));
+  const sectionFile = join(directory, 'task-completion.md');
+  writeFileSync(sectionFile, `${SECTION}\n`);
+  const { launcher } = releaseTree(directory, { server: fixture, files: { 'task-completion.md': `${SECTION}\n` } });
+  const oldCommand = process.env.LCU_MCP_COMMAND;
+  const oldSection = process.env.LCU_FIXTURE_TASK_COMPLETION;
+  const oldLog = process.env.LCU_FIXTURE_LOG;
+  process.env.LCU_MCP_COMMAND = JSON.stringify([launcher]);
+  process.env.LCU_FIXTURE_TASK_COMPLETION = sectionFile;
+  process.env.LCU_FIXTURE_LOG = join(directory, 'mcp.jsonl');
+  const handlers = new Map();
+  const tools = new Map();
+  const pi = {
+    on(event, handler) { handlers.set(event, handler); },
+    registerTool(tool) { tools.set(tool.name, tool); },
+    registerCommand() {},
+  };
+  const ctx = { sessionManager: { getSessionId: () => 'pi-strip-session' },
+    model: { id: 'pi-model' }, hasUI: false };
+  try {
+    piExtension(pi);
+    await handlers.get('before_agent_start')(
+      { systemPrompt: 'Pi base prompt', systemPromptOptions: { appendSystemPrompt: '' } }, ctx);
+    assert.deepEqual([...tools.keys()], ['js', 'js_reset']);
+    assert.equal(tools.get('js').description, 'Original JS description.');
+  } finally {
+    await handlers.get('session_shutdown')?.();
+    if (oldCommand === undefined) delete process.env.LCU_MCP_COMMAND;
+    else process.env.LCU_MCP_COMMAND = oldCommand;
+    if (oldSection === undefined) delete process.env.LCU_FIXTURE_TASK_COMPLETION;
+    else process.env.LCU_FIXTURE_TASK_COMPLETION = oldSection;
     if (oldLog === undefined) delete process.env.LCU_FIXTURE_LOG;
     else process.env.LCU_FIXTURE_LOG = oldLog;
     rmSync(directory, { recursive: true, force: true });

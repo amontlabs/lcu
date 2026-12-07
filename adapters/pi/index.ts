@@ -727,6 +727,9 @@ export default function (pi: ExtensionAPI, options: {
           cwd: process.cwd(),
           adapter,
           log,
+          // Pi cannot act on ::browser-complete (only the ChatGPT desktop UI does), so list js
+          // without the app's task-completion section — same as Antigravity (#104).
+          stripBrowserComplete: true,
           allowedOrigins: originsFromEnvironment(),
           onElicitation: async (params, { signal }) => {
             const ctx = approvalContext;
