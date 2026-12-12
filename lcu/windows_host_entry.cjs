@@ -12,6 +12,7 @@ async function start() {
   const pipe = `\\\\.\\pipe\\lcu-wre-${cryptoForEntry.randomUUID()}`;
   const host = await createPipeHost({
     codexCliPath: cli,
+    getCodexCliPath: () => cli,
     nativePipeDirectory: pipe,
     windowsHelperPath: helper,
     windowsHelperTransportModulePath: transport,

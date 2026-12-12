@@ -15,8 +15,7 @@
 const {isBuiltin} = require('node:module');
 const acorn = require('./vendor/acorn/acorn.js');
 
-const FACTORY_OPTIONS = ['codexCliPath', 'nativePipeDirectory', 'windowsHelperPath',
-  'windowsHelperTransportModulePath'];
+const FACTORY_OPTIONS = ['nativePipeDirectory', 'windowsHelperPath', 'windowsHelperTransportModulePath'];
 const FACTORY_MARKERS = ['closeActiveTurn', 'nativePipeDirectory'];
 const WEBPACK_RUNTIME = 'lcu-webpack-runtime.cjs';
 
@@ -397,7 +396,7 @@ function isFactory(node) {
     if (p.key.type === 'Identifier') keys.add(p.key.name);
     else if (p.key.type === 'Literal') keys.add(String(p.key.value));
   }
-  return FACTORY_OPTIONS.every(name => keys.has(name));
+  return (keys.has('codexCliPath') || keys.has('getCodexCliPath')) && FACTORY_OPTIONS.every(name => keys.has(name));
 }
 
 // A top-level statement made only of assignments to (or updates of) bindings or property
