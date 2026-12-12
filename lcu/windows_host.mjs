@@ -17,7 +17,8 @@ import { component } from './windows.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const BUNDLE_PATH = /^\.vite\/build\/[^/]+\.js$/;
-const FACTORY_OPTIONS = ['codexCliPath', 'nativePipeDirectory', 'windowsHelperPath', 'windowsHelperTransportModulePath'];
+const CLI_OPTIONS = ['codexCliPath', 'getCodexCliPath'];
+const FACTORY_OPTIONS = ['nativePipeDirectory', 'windowsHelperPath', 'windowsHelperTransportModulePath'];
 const ANALYZER = join(HERE, 'windows_host_analyze.cjs');
 const GENERATED = 'lcu-original-pipe-host.cjs';
 const WEBPACK_RUNTIME = 'lcu-webpack-runtime.cjs';
@@ -138,7 +139,8 @@ function packageFiles(archive, members, name) {
 function factoryCandidates(archive, members) {
   const bundles = [...members].filter((member) => BUNDLE_PATH.test(member)).sort();
   const sources = readAsarMembers(archive, bundles);
-  return bundles.filter((name) => FACTORY_OPTIONS.every((option) => sources[name].includes(option)))
+  return bundles.filter((name) => FACTORY_OPTIONS.every((option) => sources[name].includes(option)) &&
+    CLI_OPTIONS.some((option) => sources[name].includes(option)))
     .map((name) => [name, decode(sources[name], name)]);
 }
 
@@ -173,7 +175,7 @@ export function planOriginalAsar(archive, { node }) {
   }
   if (!results.length) {
     throw unavailable('no bundle in .vite/build has a native-pipe host factory, at its top level or in a webpack module ' +
-      `(a function taking ${FACTORY_OPTIONS.slice(0, -1).join(', ')} and ${FACTORY_OPTIONS.at(-1)} options)`);
+      `(a function taking ${CLI_OPTIONS.join(' or ')}, ${FACTORY_OPTIONS.slice(0, -1).join(', ')} and ${FACTORY_OPTIONS.at(-1)} options)`);
   }
   if (results.length !== 1 || results[0][1].matches !== 1) throw unavailable('more than one top-level native-pipe host factory matches');
   const [main, response] = results[0];

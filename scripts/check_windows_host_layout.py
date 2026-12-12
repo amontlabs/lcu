@@ -43,7 +43,7 @@ Module._resolveFilename = function (request, ...rest) {
 };
 const factory = require(process.argv[2]);
 (async () => {
-  const host = await factory({codexCliPath: 'codex', nativePipeDirectory: process.argv[3],
+  const host = await factory({codexCliPath: 'codex', getCodexCliPath: () => 'codex', nativePipeDirectory: process.argv[3],
     windowsHelperPath: 'helper.exe', windowsHelperTransportModulePath: 'transport.js'});
   const closed = await host.closeActiveTurn({sessionId: 'unknown', turnId: 'unknown'});
   await host.dispose();

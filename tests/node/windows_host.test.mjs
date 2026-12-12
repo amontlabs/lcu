@@ -83,7 +83,7 @@ function fixture(t) {
 Module._resolveFilename=function(request,...rest){if(request==='electron'||request.startsWith('electron/'))throw new Error('blocked electron');
   return resolve.call(this,request,...rest);};
 const factory=require(process.argv[2]);
-(async()=>{const host=await factory({codexCliPath:'cli',nativePipeDirectory:'/pipe-dir',windowsHelperPath:'helper',windowsHelperTransportModulePath:process.argv[3]});
+(async()=>{const host=await factory({codexCliPath:'cli',getCodexCliPath:()=>'cli',nativePipeDirectory:'/pipe-dir',windowsHelperPath:'helper',windowsHelperTransportModulePath:process.argv[3]});
   const result={keys:Object.keys(host).sort(),probe:host.probe,closed:await host.closeActiveTurn({sessionId:'s',turnId:'t'})};
   if(typeof host.dispose==='function')await host.dispose();console.log(JSON.stringify(result));})().catch(e=>{console.error(e);process.exit(1)});\n`);
     const transport = write(join(base, 'transport.mjs'), 'export const value = "transport";\n');
@@ -238,6 +238,7 @@ test('the plan is read-only and needs no repository hash; the factory must be un
   writeFileSync(f.archive, Buffer.concat([readFileSync(f.archive), Buffer.from('tampered')]));
   assert.equal(planOriginalHost(f.app, { node: NODE }).module, plan.module);
   for (const source of [`function Kne({codexCliPath,nativePipeDirectory,windowsHelperPath}){return {closeActiveTurn(){}}}`,
+    `const getCodexCliPath=1;function Kne({nativePipeDirectory,windowsHelperPath,windowsHelperTransportModulePath}){return {closeActiveTurn(){}}}`,
     `const Kne=(${OPTIONS})=>1;`, `if(1){function Kne(${OPTIONS}){return {closeActiveTurn(){}}}}`, `const decoy="function Wre(${OPTIONS}){}";`]) {
     f.layoutError(f.members(source), /no bundle in .vite\/build has a native-pipe host factory/);
   }
@@ -351,6 +352,20 @@ test('a webpack build runs the host from its own module without starting the app
   assert.equal(existsSync(join(derived, `${LOCATION}worker-2-h.js`)), false);
   const derivedRuntime = readFileSync(join(derived, `${LOCATION}lcu-webpack-runtime.cjs`), 'utf8');
   assert.equal(derivedRuntime, members[WEBPACK_ENTRY].replace('var o=r(99);module.exports=o', 'r.e(1);r.e(2);module.exports=r;'));
+});
+
+test('the generated launcher supplies the selected CLI to both Windows host signatures', (t) => {
+  for (const [option, read] of [['codexCliPath', 'g'], ['getCodexCliPath', 'g()']]) {
+    const f = fixture(t);
+    // Report the path received by the factory through the launcher's ready handshake.
+    const host = webpackHost('', `return {pipePath:${read},closeActiveTurn(){},dispose(){}}`).replace('codexCliPath', option);
+    const entry = f.extract(webpackMembers(host));
+    const cli = join(f.base, 'Codex CLI', 'codex.exe');
+    const result = spawnSync(NODE, [entry], { cwd: f.base, encoding: 'utf8', input: '', timeout: 10000,
+      env: { ...minimalEnv(), CODEX_CLI_PATH: cli, LCU_WRE_HELPER_PATH: 'helper.exe', LCU_WRE_TRANSPORT_PATH: 'transport.js' } });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(JSON.parse(result.stdout).pipePath, cli, option);
+  }
 });
 
 test('a webpack module import is treated as a module namespace for top-level statements', (t) => {
