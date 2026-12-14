@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import atexit
 import contextvars
+import importlib
 import json
 import logging
 import os
@@ -175,21 +176,44 @@ def _result_for_hermes(result: dict[str, Any]) -> str | dict[str, Any]:
     }
 
 
+def _import_hermes_module(*names: str, attr: str | None = None) -> Any:
+    """Import the first available Hermes module or attribute, preferring Hermes 1.0+ paths."""
+    if not names:
+        raise ValueError("at least one Hermes module name is required")
+    last_error: ImportError | None = None
+    for name in names:
+        try:
+            module = importlib.import_module(name)
+        except ModuleNotFoundError as exc:
+            if exc.name == name or (exc.name and name.startswith(f"{exc.name}.")):
+                last_error = exc
+                continue
+            raise
+        if attr is None:
+            return module
+        if hasattr(module, attr):
+            return getattr(module, attr)
+        last_error = ImportError(f"cannot import name {attr!r} from {name!r}")
+    assert last_error is not None
+    raise last_error
+
+
 def _approval_choice(message: str, description: str, *, title: str,
                      allow_session: bool, allow_permanent: bool) -> Any:
     """Use Hermes' owning CLI/TUI or gateway approval surface and return its exact choice."""
-    from tools import approval_context as approval_ctx
+    approval_ctx = _import_hermes_module("approval.context", "tools.approval_context")
     is_api_run = (approval_ctx._get_session_platform() == "api_server"
                   and not approval_ctx._is_cron_approval_context()
                   and not approval_ctx._is_single_query_approval_context())
     if approval_ctx._is_gateway_approval_context() or is_api_run:
-        from tools import approval as approval
-        from tools import approval_gateway_wait as gateway_wait
+        notify_cb_lookup = _import_hermes_module("approval.gate", "tools.approval", attr="_gateway_notify_cb")
+        await_gateway_decision = _import_hermes_module(
+            "approval.gateway_wait", "tools.approval_gateway_wait", attr="_await_gateway_decision")
         session_key = approval_ctx.get_current_session_key()
-        notify_cb = approval._gateway_notify_cb(session_key)
+        notify_cb = notify_cb_lookup(session_key)
         if notify_cb is None:
             return "cancel"
-        decision = gateway_wait._await_gateway_decision(
+        decision = await_gateway_decision(
             session_key, notify_cb,
             {"command": message, "description": description,
              "pattern_key": "mcp_elicitation", "pattern_keys": ["mcp_elicitation"],
@@ -204,13 +228,14 @@ def _approval_choice(message: str, description: str, *, title: str,
     if (approval_ctx._is_cron_approval_context() or approval_ctx._is_single_query_approval_context()
             or cli_callback is None):
         return "cancel"
-    from tools.approval_prompt import prompt_dangerous_approval
+    prompt_dangerous_approval = _import_hermes_module(
+        "approval.prompt", "tools.approval_prompt", attr="prompt_dangerous_approval")
     choice = prompt_dangerous_approval(
         message, description, allow_session=allow_session, allow_permanent=allow_permanent,
         approval_callback=cli_callback, title=title)
     if choice in {"deny", "decline"}:
         try:
-            from tools.interrupt import is_interrupted
+            is_interrupted = _import_hermes_module("tools.context", "tools.interrupt", attr="is_interrupted")
             if is_interrupted():
                 return "cancel"
         except Exception:

@@ -1,3 +1,5 @@
+from contextlib import contextmanager
+import importlib
 import importlib.util
 import json
 import os
@@ -72,6 +74,88 @@ class LegacyContext(FakeContext):
 
 
 class HermesHarnessTests(unittest.TestCase):
+    def _load_plugin_module(self, module_name):
+        spec = importlib.util.spec_from_file_location(module_name, PLUGIN / "__init__.py")
+        plugin = importlib.util.module_from_spec(spec)
+        assert spec and spec.loader
+        spec.loader.exec_module(plugin)
+        return plugin
+
+    @contextmanager
+    def _isolated_hermes_modules(self, modules, *, extra_sys_paths=()):
+        prefixes = ("approval", "tools")
+        saved = {
+            name: sys.modules[name]
+            for name in list(sys.modules)
+            if name in prefixes or name.startswith(("approval.", "tools."))
+        }
+        for name in saved:
+            sys.modules.pop(name, None)
+        # Block ambient approval/tools packages on sys.path from leaking in: use None when no
+        # submodules are provided (exercising missing-package fallback) and an empty __path__ stub
+        # when submodules are mocked directly.
+        stubs = {}
+        for root_pkg in prefixes:
+            if root_pkg not in modules and not any((Path(p) / root_pkg).is_dir() for p in extra_sys_paths):
+                if any(name.startswith(f"{root_pkg}.") for name in modules):
+                    pkg = types.ModuleType(root_pkg)
+                    pkg.__path__ = []
+                    stubs[root_pkg] = pkg
+                else:
+                    stubs[root_pkg] = None
+        sys.modules.update(stubs)
+        sys.modules.update(modules)
+        added_paths = [str(p) for p in extra_sys_paths]
+        sys.path[:0] = added_paths
+        if added_paths:
+            importlib.invalidate_caches()
+        try:
+            yield
+        finally:
+            for path in added_paths:
+                if path in sys.path:
+                    sys.path.remove(path)
+            if added_paths:
+                importlib.invalidate_caches()
+            for name in list(sys.modules):
+                if name in prefixes or name.startswith(("approval.", "tools.")):
+                    sys.modules.pop(name, None)
+            sys.modules.update(saved)
+
+    @staticmethod
+    def _native_approval_params():
+        return {
+            "mode": "form",
+            "message": "Allow fixture?",
+            "requestedSchema": {"type": "object", "properties": {}},
+            "_meta": {
+                "codex_approval_kind": "mcp_tool_call",
+                "connector_id": "computer-use",
+                "persist": ["session", "always"],
+                "tool_params": {"app": "dev.lcu.fixture"},
+            },
+        }
+
+    @staticmethod
+    def _make_approval_context(
+        module_name,
+        *,
+        platform="cli",
+        gateway=False,
+        cron=False,
+        single=False,
+        callback=None,
+        session_key="fixture-session",
+    ):
+        ctx = types.ModuleType(module_name)
+        ctx._get_session_platform = lambda: platform
+        ctx._is_cron_approval_context = lambda: cron
+        ctx._is_single_query_approval_context = lambda: single
+        ctx._is_gateway_approval_context = lambda: gateway
+        ctx._resolve_cli_approval_callback = lambda: callback
+        ctx.get_current_session_key = lambda: session_key
+        return ctx
+
     def load_plugin(self, home, module_name):
         plugin_dir = home / "plugins" / "lcu-cua"
         plugin_dir.mkdir(parents=True)
@@ -183,7 +267,7 @@ class HermesHarnessTests(unittest.TestCase):
                 approval_context._resolve_cli_approval_callback = lambda: "hermes-native-callback"
                 tools_module = types.ModuleType("tools")
                 tools_module.__path__ = []
-                with patch.dict(sys.modules, {
+                with self._isolated_hermes_modules({
                     "tools": tools_module, "tools.approval_prompt": approval_module,
                     "tools.approval_context": approval_context,
                 }):
@@ -207,7 +291,7 @@ class HermesHarnessTests(unittest.TestCase):
                     ("cancelled", {"action": "cancel"}),
                 ):
                     selected["value"] = scope
-                    with patch.dict(sys.modules, {
+                    with self._isolated_hermes_modules({
                         "tools": tools_module, "tools.approval_prompt": approval_module,
                         "tools.approval_context": approval_context,
                     }):
@@ -216,7 +300,7 @@ class HermesHarnessTests(unittest.TestCase):
                 self.assertNotIn("timeout_seconds", approvals[-1][2])
 
                 selected["value"] = "once"
-                with patch.dict(sys.modules, {
+                with self._isolated_hermes_modules({
                     "tools": tools_module, "tools.approval_prompt": approval_module,
                     "tools.approval_context": approval_context,
                 }):
@@ -250,7 +334,7 @@ class HermesHarnessTests(unittest.TestCase):
                               "persist": ["session", "always"],
                               "tool_params": {"app": "dev.lcu.fixture"}},
                 }
-                with patch.dict(sys.modules, {
+                with self._isolated_hermes_modules({
                     "tools": gateway_tools, "tools.approval_context": gateway_context,
                     "tools.approval": gateway_approval, "tools.approval_gateway_wait": gateway_wait,
                 }):
@@ -347,7 +431,7 @@ class HermesHarnessTests(unittest.TestCase):
                 approval_context._resolve_cli_approval_callback = lambda case=case: case["callback"]
                 if "omit" in case:
                     delattr(approval_context, case["omit"])
-                with patch.dict(sys.modules, {
+                with self._isolated_hermes_modules({
                     "tools": tools_module, "tools.approval_prompt": approval_module,
                     "tools.approval_context": approval_context,
                 }):
@@ -541,6 +625,218 @@ class HermesHarnessTests(unittest.TestCase):
             # The bridge's own stderr reaches Hermes' log, bounded per bridge.
             self.assertIn("LCU bridge: LCU-FLOOD-TEXT", logged)
             self.assertEqual(logged.count("LCU bridge:"), 200)  # BRIDGE_STDERR_LINES
+
+    def test_hermes_1_0_gateway_api_server_and_cli_approvals(self):
+        plugin = self._load_plugin_module("lcu_hermes_1_0")
+        native_params = self._native_approval_params()
+
+        for surface_name, platform, is_gateway, session_key in (
+            ("gateway", "telegram", True, "fixture-telegram-session"),
+            ("api_server", "api_server", False, "fixture-api-session"),
+        ):
+            recorded = []
+            decision_state = {"value": {"resolved": True, "choice": "always"}}
+            approval_ctx = self._make_approval_context(
+                "approval.context", platform=platform, gateway=is_gateway, session_key=session_key
+            )
+            approval_gate = types.ModuleType("approval.gate")
+            approval_gate._gateway_notify_cb = lambda session: (lambda data: None)
+            approval_gateway_wait = types.ModuleType("approval.gateway_wait")
+
+            def await_decision(session, notify, data, *, surface):
+                recorded.append((session, notify, data, surface))
+                return dict(decision_state["value"])
+
+            approval_gateway_wait._await_gateway_decision = await_decision
+
+            modules = {
+                "approval.context": approval_ctx,
+                "approval.gate": approval_gate,
+                "approval.gateway_wait": approval_gateway_wait,
+            }
+            cases = (
+                ({"resolved": True, "choice": "always"},
+                 {"action": "accept", "content": {}, "_meta": {"persist": "always"}}),
+                ({"resolved": True, "choice": "session"},
+                 {"action": "accept", "content": {}, "_meta": {"persist": "session"}}),
+                ({"resolved": True, "choice": "once"},
+                 {"action": "accept", "content": {}}),
+                ({"resolved": True, "choice": "deny"},
+                 {"action": "decline"}),
+                ({"resolved": True, "choice": "decline"},
+                 {"action": "decline"}),
+                ({"resolved": True, "cancelled": True, "choice": "once"},
+                 {"action": "cancel"}),
+                ({"resolved": False, "choice": "once"},
+                 {"action": "cancel"}),
+                ({"resolved": True, "notify_failed": True, "choice": "once"},
+                 {"action": "cancel"}),
+            )
+            with self._isolated_hermes_modules(modules):
+                for decision, expected in cases:
+                    with self.subTest(surface=surface_name, decision=decision):
+                        decision_state["value"] = decision
+                        self.assertEqual(plugin._present_elicitation(native_params), expected)
+                        last_session, last_notify, last_data, last_surface = recorded[-1]
+                        self.assertEqual(last_session, session_key)
+                        self.assertTrue(callable(last_notify))
+                        self.assertEqual(last_surface, "mcp-elicitation/lcu")
+                        self.assertEqual(last_data["command"], "Allow fixture?")
+                        self.assertIn("dev.lcu.fixture", last_data["description"])
+                        self.assertEqual(last_data["pattern_key"], "mcp_elicitation")
+                        self.assertEqual(last_data["pattern_keys"], ["mcp_elicitation"])
+                        self.assertTrue(last_data["allow_session"])
+                        self.assertTrue(last_data["allow_permanent"])
+
+        cli_calls = []
+        cli_choice = {"value": "once"}
+        interrupted = {"value": False}
+        cli_ctx = self._make_approval_context("approval.context", platform="cli", callback="hermes-1-0-cli-cb")
+        cli_prompt = types.ModuleType("approval.prompt")
+        cli_prompt.prompt_dangerous_approval = lambda message, description, **kwargs: (
+            cli_calls.append((message, description, kwargs)) or cli_choice["value"]
+        )
+        tools_context = types.ModuleType("tools.context")
+        tools_context.is_interrupted = lambda: interrupted["value"]
+
+        cli_cases = (
+            ("once", False, {"action": "accept", "content": {}}),
+            ("session", False, {"action": "accept", "content": {}, "_meta": {"persist": "session"}}),
+            ("always", False, {"action": "accept", "content": {}, "_meta": {"persist": "always"}}),
+            ("decline", False, {"action": "decline"}),
+            ("deny", False, {"action": "decline"}),
+            ("deny", True, {"action": "cancel"}),
+        )
+        with self._isolated_hermes_modules({
+            "approval.context": cli_ctx,
+            "approval.prompt": cli_prompt,
+            "tools.context": tools_context,
+        }):
+            for choice, is_int, expected in cli_cases:
+                with self.subTest(surface="cli", choice=choice, interrupted=is_int):
+                    cli_choice["value"] = choice
+                    interrupted["value"] = is_int
+                    self.assertEqual(plugin._present_elicitation(native_params), expected)
+                    self.assertEqual(cli_calls[-1][2]["approval_callback"], "hermes-1-0-cli-cb")
+
+    def test_hermes_1_0_2_mixed_compat_layout_uses_approval_gateway_wait(self):
+        plugin = self._load_plugin_module("lcu_hermes_1_0_2_compat")
+        native_params = self._native_approval_params()
+
+        for surface_name, platform, is_gateway, session_key in (
+            ("gateway", "telegram", True, "compat-telegram"),
+            ("api_server", "api_server", False, "compat-api"),
+        ):
+            recorded = []
+            compat_ctx = self._make_approval_context(
+                "tools.approval_context", platform=platform, gateway=is_gateway, session_key=session_key
+            )
+            compat_gate = types.ModuleType("tools.approval")
+            compat_gate._gateway_notify_cb = lambda session: (lambda data: None)
+            compat_prompt = types.ModuleType("tools.approval_prompt")
+            compat_prompt.prompt_dangerous_approval = lambda *args, **kwargs: "once"
+            compat_interrupt = types.ModuleType("tools.interrupt")
+            compat_interrupt.is_interrupted = lambda: False
+            approval_gateway_wait = types.ModuleType("approval.gateway_wait")
+
+            def await_decision(session, notify, data, *, surface):
+                recorded.append((session, data, surface))
+                return {"resolved": True, "choice": "session"}
+
+            approval_gateway_wait._await_gateway_decision = await_decision
+
+            # Matches Hermes v1.0.2 compat/moves.py: tools.approval_gateway_wait is absent.
+            with self._isolated_hermes_modules({
+                "tools.approval_context": compat_ctx,
+                "tools.approval": compat_gate,
+                "tools.approval_prompt": compat_prompt,
+                "tools.interrupt": compat_interrupt,
+                "approval.gateway_wait": approval_gateway_wait,
+            }):
+                with self.subTest(surface=surface_name):
+                    self.assertEqual(
+                        plugin._present_elicitation(native_params),
+                        {"action": "accept", "content": {}, "_meta": {"persist": "session"}},
+                    )
+                    self.assertEqual(recorded[-1][0], session_key)
+                    self.assertEqual(recorded[-1][2], "mcp-elicitation/lcu")
+
+    def test_missing_gateway_wait_fails_closed_on_both_paths(self):
+        plugin = self._load_plugin_module("lcu_hermes_missing_gateway_wait")
+        native_params = self._native_approval_params()
+        approval_ctx = self._make_approval_context(
+            "approval.context", platform="telegram", gateway=True, session_key="missing-wait-session"
+        )
+        approval_gate = types.ModuleType("approval.gate")
+        approval_gate._gateway_notify_cb = lambda session: (lambda data: None)
+
+        with self._isolated_hermes_modules({
+            "approval.context": approval_ctx,
+            "approval.gate": approval_gate,
+        }):
+            with self.assertRaises(ModuleNotFoundError):
+                plugin._approval_choice(
+                    "Allow fixture?", "desc", title="title", allow_session=True, allow_permanent=True
+                )
+            self.assertEqual(plugin._present_elicitation(native_params), {"action": "cancel"})
+
+    def test_broken_transitive_import_does_not_fall_back(self):
+        plugin = self._load_plugin_module("lcu_hermes_transitive_import")
+        native_params = self._native_approval_params()
+        approval_ctx = self._make_approval_context(
+            "approval.context", platform="telegram", gateway=True, session_key="broken-dep-session"
+        )
+        approval_gate = types.ModuleType("approval.gate")
+        approval_gate._gateway_notify_cb = lambda session: (lambda data: None)
+        legacy_wait_called = []
+        legacy_gateway_wait = types.ModuleType("tools.approval_gateway_wait")
+        legacy_gateway_wait._await_gateway_decision = lambda *args, **kwargs: (
+            legacy_wait_called.append((args, kwargs)) or {"resolved": True, "choice": "once"}
+        )
+
+        with tempfile.TemporaryDirectory(prefix="lcu-hermes-broken-dep-") as temporary:
+            pkg_dir = Path(temporary) / "approval"
+            pkg_dir.mkdir()
+            (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+            (pkg_dir / "gateway_wait.py").write_text("import missing_dep\n", encoding="utf-8")
+            with self._isolated_hermes_modules(
+                {
+                    "approval.context": approval_ctx,
+                    "approval.gate": approval_gate,
+                    "tools.approval_gateway_wait": legacy_gateway_wait,
+                },
+                extra_sys_paths=[temporary],
+            ):
+                with self.assertRaises(ModuleNotFoundError) as exc_ctx:
+                    plugin._approval_choice(
+                        "Allow fixture?", "desc", title="title", allow_session=True, allow_permanent=True
+                    )
+                self.assertEqual(exc_ctx.exception.name, "missing_dep")
+                self.assertEqual(plugin._present_elicitation(native_params), {"action": "cancel"})
+                self.assertEqual(legacy_wait_called, [])
+
+    def test_tools_context_without_is_interrupted_falls_back_to_tools_interrupt(self):
+        plugin = self._load_plugin_module("lcu_hermes_interrupt_fallback")
+        native_params = self._native_approval_params()
+        approval_ctx = self._make_approval_context(
+            "approval.context", platform="cli", callback="cli-cb"
+        )
+        approval_prompt = types.ModuleType("approval.prompt")
+        approval_prompt.prompt_dangerous_approval = lambda *args, **kwargs: "deny"
+        tools_context = types.ModuleType("tools.context")
+        tools_interrupt = types.ModuleType("tools.interrupt")
+        interrupted = {"value": True}
+        tools_interrupt.is_interrupted = lambda: interrupted["value"]
+
+        with self._isolated_hermes_modules({
+            "approval.context": approval_ctx,
+            "approval.prompt": approval_prompt,
+            "tools.context": tools_context,
+            "tools.interrupt": tools_interrupt,
+        }):
+            self.assertEqual(plugin._present_elicitation(native_params), {"action": "cancel"})
+            interrupted["value"] = False
+            self.assertEqual(plugin._present_elicitation(native_params), {"action": "decline"})
 
 
 if __name__ == "__main__":
