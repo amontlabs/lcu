@@ -31,12 +31,6 @@ app=$(expand "${LCU_APP:-/Applications/ChatGPT.app}")
 lcu=$prefix/current/bin/lcu
 registered=$state/registered
 
-# The marker alone would outlive a registration removed from Claude Code's configuration.
-if [ -x "$lcu" ] && [ "$(cat "$registered" 2>/dev/null || true)" = "$lcu" ] &&
-    plutil -extract mcpServers.lcu json -o /dev/null "$HOME/.claude.json" >/dev/null 2>&1; then
-  exit 0
-fi
-
 # One line for the person, as the hook's JSON output. The session starts either way.
 tell() {
   printf '{"systemMessage": "LCU plugin: %s"}\n' \
@@ -54,6 +48,20 @@ tell_once() {
   tell "$@"
 }
 
+# Codex loads `.claude-plugin` plugins and injects PLUGIN_ROOT and PLUGIN_DATA alongside
+# CLAUDE_PLUGIN_* (`codex-rs/hooks/src/engine/discovery.rs`). This plugin registers Claude Code only.
+if { [ -n "${PLUGIN_ROOT:-}" ] && [ "$PLUGIN_ROOT" = "${CLAUDE_PLUGIN_ROOT:-}" ]; } ||
+    { [ -n "${PLUGIN_DATA:-}" ] && [ "$PLUGIN_DATA" = "${CLAUDE_PLUGIN_DATA:-}" ]; }; then
+  tell_once non-claude-host "this plugin registers Claude Code only." \
+    "For Codex, run lcu setup --agent codex or disable lcu@lcu in Codex: $GUIDE"
+fi
+
+# The marker alone would outlive a registration removed from Claude Code's configuration.
+if [ -x "$lcu" ] && [ "$(cat "$registered" 2>/dev/null || true)" = "$lcu" ] &&
+    plutil -extract mcpServers.lcu json -o /dev/null "$HOME/.claude.json" >/dev/null 2>&1; then
+  exit 0
+fi
+
 case "$(uname -s)-$(uname -m)" in
   Darwin-arm64) ;;
   *) tell_once platform "it installs and registers LCU on Apple Silicon macOS only." \
@@ -64,6 +72,18 @@ esac
 [ -z "${CLAUDE_CONFIG_DIR:-}" ] ||
   tell_once config-dir "CLAUDE_CONFIG_DIR is set, and lcu setup registers only the default" \
     "Claude Code configuration. Unset it, or register by hand: $GUIDE"
+
+# `lcu setup` refuses a symlinked destination path (`regularPath`), so avoid retrying every session.
+symlinked=
+for path in "$HOME/.claude" "$HOME/.claude/settings.json"; do
+  if [ -L "$path" ]; then
+    symlinked=$path
+    break
+  fi
+done
+[ -z "$symlinked" ] ||
+  tell_once symlink-settings "$symlinked is a symlink, which lcu setup refuses." \
+    "Configure Claude Code manually, or replace the symlink with a regular path: $GUIDE"
 
 # Sessions can start together; one of them does the work.
 mkdir -p "$state"

@@ -259,6 +259,73 @@ class ClaudePluginHookTests(unittest.TestCase):
         self.assertIsNone(self.run_hook(**redirected))
         self.assertEqual(self.recorded('lcu.calls'), [])
 
+    def test_codex_host_env_gets_one_notice_and_skips_claude_registration(self):
+        shutil.copytree(self.record, self.lcu.parent, ignore=shutil.ignore_patterns('*.calls'))
+        target = self.home / 'dotfiles/settings.json'
+        target.parent.mkdir(parents=True)
+        target.write_text('{}\n')
+        (self.home / '.claude').mkdir()
+        (self.home / '.claude/settings.json').symlink_to(target)
+        plugin_root = str(self.state.parent / 'cache/lcu/lcu/0.1.1')
+        cases = (
+            {'PLUGIN_ROOT': plugin_root, 'CLAUDE_PLUGIN_ROOT': plugin_root,
+             'PLUGIN_DATA': str(self.state), 'CLAUDE_PLUGIN_DATA': str(self.state)},
+            {'PLUGIN_ROOT': plugin_root, 'CLAUDE_PLUGIN_ROOT': plugin_root},
+            {'PLUGIN_DATA': str(self.state), 'CLAUDE_PLUGIN_DATA': str(self.state)},
+            {'PLUGIN_ROOT': plugin_root, 'CLAUDE_PLUGIN_ROOT': plugin_root, 'FAKE_OS': 'Linux', 'FAKE_ARCH': 'x86_64'},
+        )
+        for overrides in cases:
+            with self.subTest(**overrides):
+                shutil.rmtree(self.state, ignore_errors=True)
+                message = self.run_hook(**overrides)
+                self.assertIn('registers Claude Code only', message)
+                self.assertIn('lcu setup --agent codex', message)
+                self.assertIsNone(self.run_hook(**overrides))
+        self.assertEqual(self.recorded('curl.calls'), [])
+        self.assertEqual(self.recorded('lcu.calls'), [])
+        self.assertFalse((self.state / 'registered').exists())
+
+    def test_an_unrelated_plugin_root_env_does_not_skip_claude_registration(self):
+        shutil.copytree(self.record, self.lcu.parent, ignore=shutil.ignore_patterns('*.calls'))
+        message = self.run_hook(PLUGIN_ROOT='/some/other/plugin', CLAUDE_PLUGIN_ROOT=str(PLUGIN))
+        self.assertIn('LCU is registered for Claude Code', message)
+        self.assertEqual(len(self.recorded('lcu.calls')), 1)
+
+    def test_symlinked_claude_settings_gets_one_notice_and_recovers_when_replaced(self):
+        shutil.copytree(self.record, self.lcu.parent, ignore=shutil.ignore_patterns('*.calls'))
+        target = self.home / 'dotfiles/settings.json'
+        target.parent.mkdir(parents=True)
+        target.write_text('{}\n')
+        claude_dir = self.home / '.claude'
+        claude_dir.mkdir()
+        settings = claude_dir / 'settings.json'
+        settings.symlink_to(target)
+
+        message = self.run_hook()
+        self.assertIn(f'{settings} is a symlink', message)
+        self.assertIsNone(self.run_hook())
+        self.assertEqual(self.recorded('lcu.calls'), [])
+        self.assertEqual(self.recorded('curl.calls'), [])
+
+        # Replacing the symlink with a regular file lets the next session register normally.
+        settings.unlink()
+        settings.write_text('{}\n')
+        self.assertIn('LCU is registered for Claude Code', self.run_hook())
+        self.assertEqual(len(self.recorded('lcu.calls')), 1)
+
+    def test_symlinked_claude_directory_gets_one_notice_and_no_action(self):
+        target_dir = self.home / 'dotfiles/claude'
+        target_dir.mkdir(parents=True)
+        claude_dir = self.home / '.claude'
+        claude_dir.symlink_to(target_dir)
+
+        message = self.run_hook()
+        self.assertIn(f'{claude_dir} is a symlink', message)
+        self.assertIsNone(self.run_hook())
+        self.assert_nothing_installed()
+        self.assertEqual(self.recorded('curl.calls'), [])
+        self.assertEqual(self.recorded('lcu.calls'), [])
+
     def test_a_session_that_finds_another_one_working_leaves_it_alone(self):
         lock = self.state / 'lock'
         lock.mkdir(parents=True)
