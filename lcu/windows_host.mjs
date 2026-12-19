@@ -145,14 +145,15 @@ function factoryCandidates(archive, members) {
 }
 
 /** A webpack build's chunks and package dependencies, and the runtime derived from the app's entry. */
-function planWebpack(archive, members, { eager, lazy }, node) {
+function planWebpack(archive, members, { eager, lazy, defaultPipe, pipeListeners }, node) {
   const { main: entry } = JSON.parse(readAsarMembers(archive, ['package.json'])['package.json']);
   if (!members.has(entry)) throw unavailable(`the webpack entry ${JSON.stringify(entry)} is missing`);
   const prefix = `${entry.slice(0, -'.js'.length)}-`;
   const chunks = [...members].filter((member) => member.startsWith(prefix) && BUNDLE_PATH.test(member)).sort();
   const sources = readAsarMembers(archive, [entry, ...chunks]);
   const { runtime, packages } = analyze(node, { op: 'webpack', entry: decode(sources[entry], entry),
-    chunks: Object.fromEntries(chunks.map((name) => [name, decode(sources[name], name)])), eager, lazy });
+    chunks: Object.fromEntries(chunks.map((name) => [name, decode(sources[name], name)])),
+    eager, lazy, defaultPipe, pipeListeners });
   const contents = Object.fromEntries(chunks.map((name) => [name, sources[name]]));
   contents[posix.join(posix.dirname(entry), WEBPACK_RUNTIME)] = Buffer.from(runtime);
   for (const name of packages.optional) {

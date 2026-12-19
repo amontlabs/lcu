@@ -123,6 +123,9 @@ class Scan {
     this.memberWritten = new Set();
     this.depth = 0;
     this.immediate = new Set();
+    this.parents = [];
+    this.freeRefs = new Map();
+    this.trackRefs = false;
     // Set for webpack module code: the module's require parameter, and what it reaches. `eager`
     // runs when the module loads; `lazy` only if the function around it is called.
     this.webpackRequire = null;
@@ -136,13 +139,20 @@ class Scan {
     return false;
   }
 
-  ref(name, write) {
+  ref(name, write, node = null) {
     if (this.bound(name)) return;
     // Dynamic code and an escaping `require` hide dependencies from this static analysis.
     if (name === 'eval') this.problems.add('eval, which makes name resolution dynamic');
     if (name === 'require') this.problems.add('a reference to require other than a require("literal") call');
     this.free.add(name);
     if (write) this.written.add(name);
+    if (this.trackRefs && node) {
+      const at = this.parents.at(-1) === node ? this.parents.length - 1 : this.parents.length;
+      let list = this.freeRefs.get(name);
+      if (!list) this.freeRefs.set(name, list = []);
+      list.push({node, parent: this.parents[at - 1], grandparent: this.parents[at - 2],
+        declaration: this.parents[at - 3], container: this.parents[at - 4]});
+    }
   }
 
   // Code that runs while the module loads (not inside a function) and assigns to a property
@@ -163,8 +173,18 @@ class Scan {
 
   visit(node) {
     if (!node) return;
-    const handler = this['on' + node.type];
-    if (handler) handler.call(this, node); else this.children(node);
+    if (!this.trackRefs) {
+      const handler = this['on' + node.type];
+      if (handler) handler.call(this, node); else this.children(node);
+      return;
+    }
+    this.parents.push(node);
+    try {
+      const handler = this['on' + node.type];
+      if (handler) handler.call(this, node); else this.children(node);
+    } finally {
+      this.parents.pop();
+    }
   }
 
   children(node) {
@@ -199,7 +219,7 @@ class Scan {
   // Assignment targets: identifiers are written, member targets are evaluated.
   assignPattern(node) {
     switch (node.type) {
-      case 'Identifier': this.ref(node.name, true); break;
+      case 'Identifier': this.ref(node.name, true, node); break;
       case 'ObjectPattern':
         for (const p of node.properties) {
           if (p.type === 'RestElement') { this.assignPattern(p.argument); continue; }
@@ -214,7 +234,7 @@ class Scan {
     }
   }
 
-  onIdentifier(node) { this.ref(node.name, false); }
+  onIdentifier(node) { this.ref(node.name, false, node); }
   onMemberExpression(node) { this.visit(node.object); if (node.computed) this.visit(node.property); }
   onProperty(node) { if (node.computed) this.visit(node.key); this.visit(node.value); }
   onMethodDefinition(node) { if (node.computed) this.visit(node.key); this.visit(node.value); }
@@ -246,7 +266,7 @@ class Scan {
 
   onAssignmentExpression(node) {
     if (node.left.type === 'Identifier' || node.operator !== '=') {
-      if (node.left.type === 'Identifier') this.ref(node.left.name, true);
+      if (node.left.type === 'Identifier') this.ref(node.left.name, true, node.left);
       else { this.noteMemberWrite(node.left); this.visit(node.left); }
     } else {
       this.assignPattern(node.left);
@@ -255,7 +275,7 @@ class Scan {
   }
 
   onUpdateExpression(node) {
-    if (node.argument.type === 'Identifier') this.ref(node.argument.name, true);
+    if (node.argument.type === 'Identifier') this.ref(node.argument.name, true, node.argument);
     else { this.noteMemberWrite(node.argument); this.visit(node.argument); }
   }
 
@@ -343,7 +363,7 @@ class Scan {
         this.visit(node.left);
         // `for (var x of ...)` outside any function writes the top-level x.
         if (node.left.kind === 'var') for (const d of node.left.declarations) {
-          for (const name of patternNames(d.id, [])) this.ref(name, true);
+          for (const name of patternNames(d.id, [])) this.ref(name, true, d.id);
         }
       } else {
         this.assignPattern(node.left);
@@ -361,6 +381,23 @@ class Scan {
   program(node) {
     this.scoped(hoistedNames(node.body), () => { for (const s of node.body) this.visit(s); });
   }
+}
+
+// Scan visits declaration initializers directly and skips the block of a function body.
+// Revisit the statements without binding the listener handle, so nested shadows still
+// resolve locally but every use of this handle must be a direct close() call.
+function onlyClosesListener({grandparent: call, declaration, container}) {
+  if (declaration?.type !== 'VariableDeclaration' || !['const', 'let'].includes(declaration.kind)) return false;
+  const id = declaration.declarations.find(d => d.init === call)?.id;
+  if (id?.type !== 'Identifier') return false;
+  const block = container?.type === 'BlockStatement' ? container : container?.body;
+  if (block?.type !== 'BlockStatement' || !block.body.includes(declaration)) return false;
+  const scan = Object.assign(new Scan(), {trackRefs: true});
+  for (const statement of block.body) scan.visit(statement);
+  return (scan.freeRefs.get(id.name) || []).every(({node, parent: member, grandparent: use}) =>
+    member?.type === 'MemberExpression' && member.object === node && !member.computed &&
+    member.property.name === 'close' && use?.type === 'CallExpression' && use.callee === member &&
+    use.arguments.length === 0);
 }
 
 function classify(spec) {
@@ -386,8 +423,8 @@ function listRequires(files) {
   return {ok: true, files: result};
 }
 
-function isFactory(node) {
-  if (node.type !== 'FunctionDeclaration' || !node.id || node.params.length === 0) return false;
+function hasFactoryOptions(node) {
+  if (!Array.isArray(node?.params) || node.params.length === 0) return false;
   const first = node.params[0];
   if (first.type !== 'ObjectPattern') return false;
   const keys = new Set();
@@ -397,6 +434,30 @@ function isFactory(node) {
     else if (p.key.type === 'Literal') keys.add(String(p.key.value));
   }
   return (keys.has('codexCliPath') || keys.has('getCodexCliPath')) && FACTORY_OPTIONS.every(name => keys.has(name));
+}
+
+function isFactory(node) {
+  return node.type === 'FunctionDeclaration' && Boolean(node.id) && hasFactoryOptions(node);
+}
+
+function usesArguments(node) {
+  if (!node || typeof node !== 'object') return false;
+  if (node.type === 'Identifier') return node.name === 'arguments';
+  if (node.type === 'MemberExpression') return usesArguments(node.object) || (node.computed && usesArguments(node.property));
+  if (node.type === 'Property') return (node.computed && usesArguments(node.key)) || usesArguments(node.value);
+  if (node.type === 'MethodDefinition') return node.computed && usesArguments(node.key);
+  if (node.type === 'FunctionDeclaration' || node.type === 'FunctionExpression' ||
+      node.type === 'StaticBlock' || node.type === 'PropertyDefinition') return false;
+  for (const key of Object.keys(node)) {
+    if (key === 'type' || key === 'start' || key === 'end') continue;
+    const value = node[key];
+    if (Array.isArray(value)) {
+      if (value.some(item => item && typeof item.type === 'string' && usesArguments(item))) return true;
+    } else if (value && typeof value.type === 'string') {
+      if (usesArguments(value)) return true;
+    }
+  }
+  return false;
 }
 
 // A top-level statement made only of assignments to (or updates of) bindings or property
@@ -429,12 +490,13 @@ function isRequireCall(node) {
 
 function entriesOf(program, webpackRequire) {
   const entries = [];
-  const newScan = () => Object.assign(new Scan(), {webpackRequire});
+  const newScan = () => Object.assign(new Scan(), {webpackRequire, trackRefs: true});
   const add = (entry, scan) => {
     entry.free = scan.free; entry.written = scan.written;
     entry.requires = scan.requires; entry.imports = scan.imports; entry.problems = scan.problems;
     entry.memberWritten = scan.memberWritten;
     entry.eager = scan.eager; entry.lazy = scan.lazy;
+    entry.freeRefs = scan.freeRefs;
     if (entry.names.includes('require') || entry.names.includes('eval')) {
       scan.problems.add('a binding named require or eval, which hides dependencies');
     }
@@ -513,36 +575,169 @@ function moduleTables(program) {
   return tables.filter(isModuleTable);
 }
 
+function findInlinedFactories(moduleFn) {
+  if (moduleFn.body.type !== 'BlockStatement') return [];
+  const found = [];
+  const scopes = [];
+  const shadowed = () => new Set(scopes.flatMap(scope => [...scope]));
+  const scoped = (names, body) => {
+    scopes.push(new Set(names));
+    try { body(); } finally { scopes.pop(); }
+  };
+  const visitList = list => { for (const item of list) if (item && typeof item.type === 'string') walk(item); };
+  const walkPattern = node => {
+    if (!node) return;
+    switch (node.type) {
+      case 'ObjectPattern':
+        for (const p of node.properties) {
+          if (p.type === 'RestElement') walkPattern(p.argument);
+          else { if (p.computed) walk(p.key); walkPattern(p.value); }
+        }
+        break;
+      case 'ArrayPattern': for (const e of node.elements) if (e) walkPattern(e); break;
+      case 'RestElement': walkPattern(node.argument); break;
+      case 'AssignmentPattern': walkPattern(node.left); walk(node.right); break;
+      default: break;
+    }
+  };
+  const visitFn = (node, includeId) => {
+    const names = [];
+    if (includeId && node.id) names.push(node.id.name);
+    for (const p of node.params) patternNames(p, names);
+    if (node.type !== 'ArrowFunctionExpression') names.push('arguments');
+    scoped(names, () => {
+      for (const p of node.params) walkPattern(p);
+      if (node.body.type !== 'BlockStatement') { walk(node.body); return; }
+      scoped(hoistedNames(node.body.body), () => visitList(node.body.body));
+    });
+  };
+  const walk = node => {
+    if (!node || typeof node !== 'object') return;
+    if (node.type === 'CallExpression' && /^(?:Arrow)?FunctionExpression$/.test(node.callee.type) &&
+        hasFactoryOptions(node.callee)) {
+      found.push({moduleFn, factory: node.callee, shadowed: shadowed()});
+    }
+    switch (node.type) {
+      case 'FunctionDeclaration': visitFn(node, false); return;
+      case 'FunctionExpression': case 'ArrowFunctionExpression': visitFn(node, true); return;
+      case 'ClassDeclaration': walk(node.superClass); walk(node.body); return;
+      case 'ClassExpression':
+        scoped(node.id ? [node.id.name] : [], () => { walk(node.superClass); walk(node.body); });
+        return;
+      case 'StaticBlock': scoped(['arguments', ...hoistedNames(node.body)], () => visitList(node.body)); return;
+      case 'PropertyDefinition':
+        if (node.computed) walk(node.key);
+        if (node.value) scoped(['arguments'], () => walk(node.value));
+        return;
+      case 'BlockStatement': scoped(lexicalNames(node.body), () => visitList(node.body)); return;
+      case 'SwitchStatement':
+        walk(node.discriminant);
+        scoped(lexicalNames(node.cases.flatMap(c => c.consequent)), () => {
+          for (const c of node.cases) { walk(c.test); visitList(c.consequent); }
+        });
+        return;
+      case 'ForStatement': {
+        const lexical = node.init && node.init.type === 'VariableDeclaration' ? lexicalNames([node.init]) : [];
+        scoped(lexical, () => { walk(node.init); walk(node.test); walk(node.update); walk(node.body); });
+        return;
+      }
+      case 'ForInStatement': case 'ForOfStatement': {
+        const lexical = node.left.type === 'VariableDeclaration' ? lexicalNames([node.left]) : [];
+        scoped(lexical, () => { walk(node.left); walk(node.right); walk(node.body); });
+        return;
+      }
+      case 'CatchClause':
+        scoped(node.param ? patternNames(node.param, []) : [], () => {
+          if (node.param) walkPattern(node.param);
+          walk(node.body);
+        });
+        return;
+      case 'MemberExpression': walk(node.object); if (node.computed) walk(node.property); return;
+      case 'Property': if (node.computed) walk(node.key); walk(node.value); return;
+      case 'MethodDefinition': if (node.computed) walk(node.key); walk(node.value); return;
+      case 'VariableDeclaration':
+        for (const d of node.declarations) { walkPattern(d.id); walk(d.init); }
+        return;
+      default:
+        for (const key of Object.keys(node)) {
+          if (key === 'type' || key === 'start' || key === 'end') continue;
+          const value = node[key];
+          if (Array.isArray(value)) visitList(value);
+          else if (value && typeof value.type === 'string') walk(value);
+        }
+    }
+  };
+  visitList(moduleFn.body.body);
+  return found;
+}
+
 // A webpack module's body is a program with one extra import, its require parameter: the one
 // module holding the factory goes through the same extraction, its require served by the
 // runtime the installer derives from the app's entry (`op: 'webpack'`). Its other parameters
 // stay undeclared, so needing one is an unresolved identifier and stops the install.
 function webpackHost(program, source) {
-  const holders = moduleTables(program).flatMap(table => table.properties.map(property => property.value))
-    .filter(fn => fn.body.type === 'BlockStatement' && fn.body.body.some(isFactory));
+  const modules = moduleTables(program).flatMap(table => table.properties.map(property => property.value));
+  const holders = modules.filter(fn => fn.body.type === 'BlockStatement' && fn.body.body.some(isFactory));
   const factories = holders.flatMap(fn => fn.body.body.filter(isFactory));
-  if (factories.length !== 1) return {ok: true, matches: factories.length};
-  const [fn] = holders;
+  if (factories.length > 1) return {ok: true, matches: factories.length};
+  let fn = null, inlined = null;
+  if (factories.length === 1) {
+    [fn] = holders;
+  } else {
+    const candidates = modules
+      .filter(m => source.slice(m.start, m.end).includes('windowsHelperTransportModulePath'))
+      .flatMap(findInlinedFactories);
+    if (candidates.length !== 1) return {ok: true, matches: candidates.length};
+    inlined = candidates[0];
+    fn = inlined.moduleFn;
+  }
   const parameter = fn.params[2];
   if (parameter?.type !== 'Identifier') throw new Unsupported('the webpack module of the native-pipe host has no require parameter');
   const strict = [program.body[0], fn.body.body[0]].some(item => item?.directive === 'use strict') ? '"use strict";' : '';
+  const prefix = `${strict}const ${parameter.name}=require("./${WEBPACK_RUNTIME}");\n`;
   const body = source.slice(fn.body.start + 1, fn.body.end - 1);
-  return hostModule(`${strict}const ${parameter.name}=require("./${WEBPACK_RUNTIME}");\n${body}`, parameter.name);
+  const offset = prefix.length - (fn.body.start + 1);
+  return hostModule(`${prefix}${body}`, parameter.name, inlined ? {
+    start: inlined.factory.start + offset,
+    end: inlined.factory.end + offset,
+    shadowed: inlined.shadowed,
+  } : null);
 }
 
-function hostModule(source, webpackRequire = null) {
+function hostModule(source, webpackRequire = null, inlined = null) {
   const program = parse(source);
-  const matches = program.body.filter(isFactory);
-  if (!matches.length && webpackRequire === null) return webpackHost(program, source);
-  if (matches.length !== 1) return {ok: true, matches: matches.length};
-  const factory = matches[0];
-  const factorySource = source.slice(factory.start, factory.end);
+  let factory, factorySource, factoryScan = null;
+  if (inlined) {
+    factorySource = source.slice(inlined.start, inlined.end);
+  } else {
+    const matches = program.body.filter(isFactory);
+    if (!matches.length && webpackRequire === null) return webpackHost(program, source);
+    if (matches.length !== 1) return {ok: true, matches: matches.length};
+    factory = matches[0];
+    factorySource = source.slice(factory.start, factory.end);
+  }
   for (const marker of FACTORY_MARKERS) {
     if (!factorySource.includes(marker)) {
       return {ok: false, error: `the native-pipe host factory no longer exposes ${marker}`};
     }
   }
+  if (inlined) {
+    factory = parse(`(${factorySource})`).body[0].expression;
+    factoryScan = Object.assign(new Scan(), {webpackRequire, trackRefs: true});
+    factoryScan.visit(factory);
+    for (const name of factoryScan.free) {
+      if (inlined.shadowed.has(name)) {
+        throw new Unsupported(`the inlined native-pipe host factory captures enclosing local binding ${name}`);
+      }
+    }
+  }
   const entries = entriesOf(program, webpackRequire);
+  const factoryEntry = inlined ? {
+    kind: 'inlined-factory', names: [], node: factory, text: factorySource, index: entries.length,
+    free: factoryScan.free, written: factoryScan.written, requires: factoryScan.requires,
+    imports: factoryScan.imports, problems: factoryScan.problems, memberWritten: factoryScan.memberWritten,
+    eager: factoryScan.eager, lazy: factoryScan.lazy, freeRefs: factoryScan.freeRefs,
+  } : entries.find(entry => entry.node === factory);
   const providers = new Map();
   for (const entry of entries) {
     if (entry.kind === 'assign' || entry.kind === 'other') continue;
@@ -561,7 +756,7 @@ function hostModule(source, webpackRequire = null) {
   }
 
   const included = new Set();
-  const queue = [entries.find(entry => entry.node === factory)];
+  const queue = [factoryEntry];
   included.add(queue[0]);
   const unresolved = new Set();
   const includedNames = new Set();
@@ -646,17 +841,112 @@ function hostModule(source, webpackRequire = null) {
   for (const entry of ordered) {
     for (const spec of entry.requires) specs.add(spec);
     for (const spec of entry.imports) imports.add(spec);
+    if (entry.kind === 'inlined-factory') continue;
     let text = entry.kind === 'let' || entry.kind === 'const' || entry.kind === 'var'
       ? `${entry.kind} ${source.slice(entry.node.start, entry.node.end)};`
       : source.slice(entry.node.start, entry.node.end);
     if ((entry.kind === 'assign' || entry.kind === 'other') && !/[;}]$/.test(text)) text += ';';
     pieces.push(text);
   }
-  pieces.push(`module.exports = ${factory.id.name};`, '');
+  pieces.push(inlined ? `module.exports = (${factorySource});` : `module.exports = ${factory.id.name};`, '');
   specs.delete(`./${WEBPACK_RUNTIME}`);
-  return {ok: true, matches: 1, factory: factory.id.name, uncarried, module: pieces.join('\n'),
+  const writtenInIncluded = name => [...included].some(entry => entry.written.has(name));
+  const allFreeRefsOf = name => {
+    const refs = [];
+    for (const entry of included) for (const item of entry.freeRefs.get(name) || []) refs.push(item);
+    return refs;
+  };
+  // Uses of the webpack require in the extracted code that may load module `id`: everything except
+  // a direct numeric call `r(otherId)`, a bound numeric import `r.bind(r|null, otherId)` (including
+  // the `r` receiver argument), or a non-loading webpack helper call (`r.n`, `r.d`, `r.r`, `r.o`).
+  const isBoundOtherImport = (call, id) => {
+    const callee = call?.type === 'CallExpression' && !call.optional ? call.callee : null;
+    if (callee?.type !== 'MemberExpression' || callee.computed || callee.optional ||
+        callee.object.type !== 'Identifier' || callee.object.name !== webpackRequire ||
+        callee.property.type !== 'Identifier' || callee.property.name !== 'bind') return false;
+    const arg = call.arguments[1];
+    return call.arguments.length === 2 && arg?.type === 'Literal' && typeof arg.value === 'number' && arg.value !== id;
+  };
+  const importSites = id => allFreeRefsOf(webpackRequire).filter(({node, parent, grandparent}) => {
+    if (parent?.type === 'CallExpression' && !parent.optional && parent.callee === node) {
+      const arg = parent.arguments[0];
+      return !(parent.arguments.length === 1 && arg?.type === 'Literal' && typeof arg.value === 'number' && arg.value !== id);
+    }
+    if (parent?.type === 'MemberExpression' && !parent.computed && !parent.optional && parent.object === node &&
+        parent.property.type === 'Identifier' && grandparent?.type === 'CallExpression' && !grandparent.optional &&
+        grandparent.callee === parent) {
+      if (['n', 'd', 'r', 'o'].includes(parent.property.name)) return false;
+      if (parent.property.name === 'bind') return !isBoundOtherImport(grandparent, id);
+    }
+    if (parent?.type === 'CallExpression' && parent.arguments[0] === node && isBoundOtherImport(parent, id)) {
+      return false;
+    }
+    return true;
+  }).length;
+  const singleWebpackImport = name => {
+    const list = providers.get(name);
+    if (!list || list.length !== 1 || assignments.has(name) || writtenInIncluded(name)) return null;
+    const [provider] = list;
+    if (!['let', 'const', 'var'].includes(provider.kind) || !webpackImport(provider)) return null;
+    const id = provider.node.init.arguments[0].value;
+    return importSites(id) === 1 ? {provider, id} : null;
+  };
+  let defaultPipe = null;
+  let defaultPipeBinding = null;
+  if (webpackRequire !== null && factory.params[0]?.type === 'ObjectPattern') {
+    const prop = factory.params[0].properties.find(p => p.type === 'Property' && !p.computed &&
+      (p.key.type === 'Identifier' ? p.key.name : p.key.type === 'Literal' ? String(p.key.value) : null) === 'nativePipeDirectory');
+    if (prop?.value.type === 'AssignmentPattern' &&
+        prop.value.right.type === 'MemberExpression' && !prop.value.right.computed &&
+        prop.value.right.object.type === 'Identifier' && prop.value.right.property.type === 'Identifier') {
+      const bindingName = prop.value.right.object.name;
+      const imp = singleWebpackImport(bindingName);
+      const refs = imp ? allFreeRefsOf(bindingName) : [];
+      if (imp && refs.length === 1 && refs[0].node === prop.value.right.object) {
+        defaultPipe = {id: imp.id, exportName: prop.value.right.property.name};
+        defaultPipeBinding = bindingName;
+      }
+    }
+  }
+  const pipeListeners = [];
+  if (webpackRequire !== null) {
+    for (const name of [...includedNames].sort()) {
+      if (name === defaultPipeBinding) continue;
+      const imp = singleWebpackImport(name);
+      if (!imp) continue;
+      const refs = allFreeRefsOf(name);
+      if (!refs.length) continue;
+      const exports = new Set();
+      let ok = true;
+      for (const ref of refs) {
+        const {node, parent: member, grandparent: call} = ref;
+        if (member?.type !== 'MemberExpression' || member.computed || member.optional || member.object !== node ||
+            member.property.type !== 'Identifier' ||
+            call?.type !== 'CallExpression' || call.optional || call.callee !== member || call.arguments.length !== 2) {
+          ok = false;
+          break;
+        }
+        const cb = call.arguments[1];
+        if (!cb || !/^(?:Arrow)?FunctionExpression$/.test(cb.type) ||
+            cb.params.length > 1 || cb.params.some(param => param.type === 'RestElement') ||
+            cb.params.some(usesArguments) || (cb.type === 'FunctionExpression' && usesArguments(cb.body)) ||
+            !onlyClosesListener(ref)) {
+          ok = false;
+          break;
+        }
+        exports.add(member.property.name);
+      }
+      if (ok && exports.size === 1) pipeListeners.push({id: imp.id, exportName: [...exports][0]});
+    }
+  }
+  const factoryName = inlined ? (factory.id?.name || '<inlined>') : factory.id.name;
+  return {ok: true, matches: 1, factory: factoryName, uncarried, module: pieces.join('\n'),
     requires: [...specs].sort().map(classify), imports: [...imports].sort().map(classify),
-    ...(webpackRequire === null ? {} : {webpack: {eager: moduleIds(ordered, 'eager'), lazy: moduleIds(ordered, 'lazy')}})};
+    ...(webpackRequire === null ? {} : {webpack: {
+      eager: moduleIds(ordered, 'eager'), lazy: moduleIds(ordered, 'lazy'),
+      ...(defaultPipe ? {defaultPipe} : {}),
+      ...(pipeListeners.length ? {pipeListeners} : {}),
+    }})};
 }
 
 const moduleIds = (entries, kind) => [...new Set(entries.flatMap(entry => [...entry[kind]]))].sort((a, b) => a - b);
@@ -669,11 +959,93 @@ function scanModule(fn) {
   return scan;
 }
 
+function webpackModuleExports(fn) {
+  const found = new Map();
+  if (fn.body.type !== 'BlockStatement') return found;
+  const eName = fn.params[0]?.type === 'Identifier' ? fn.params[0].name : null;
+  const tName = fn.params[1]?.type === 'Identifier' ? fn.params[1].name : null;
+  const rName = fn.params[2]?.type === 'Identifier' ? fn.params[2].name : null;
+  const collectObject = obj => {
+    if (obj?.type !== 'ObjectExpression') return;
+    for (const prop of obj.properties) {
+      if (prop.type !== 'Property' || prop.computed) continue;
+      const key = prop.key.type === 'Identifier' ? prop.key.name
+        : prop.key.type === 'Literal' ? String(prop.key.value) : null;
+      if (key !== null) found.set(key, prop.value);
+    }
+  };
+  for (const statement of fn.body.body) {
+    if (statement.type !== 'ExpressionStatement') continue;
+    const {expression} = statement;
+    for (const part of expression.type === 'SequenceExpression' ? expression.expressions : [expression]) {
+      if (rName && tName && part.type === 'CallExpression' && part.callee.type === 'MemberExpression' &&
+          !part.callee.computed && part.callee.object.type === 'Identifier' && part.callee.object.name === rName &&
+          part.callee.property.type === 'Identifier' && part.callee.property.name === 'd' &&
+          part.arguments.length >= 2 && part.arguments[0].type === 'Identifier' && part.arguments[0].name === tName) {
+        for (const arg of part.arguments.slice(1, 3)) collectObject(arg);
+      } else if (eName && part.type === 'AssignmentExpression' && part.operator === '=' &&
+          part.left.type === 'MemberExpression' && !part.left.computed &&
+          part.left.object.type === 'Identifier' && part.left.object.name === eName &&
+          part.left.property.type === 'Identifier' && part.left.property.name === 'exports') {
+        collectObject(part.right);
+      }
+    }
+  }
+  return found;
+}
+
+function resolveExportedFunction(fn, exportValue) {
+  let target = exportValue;
+  if (exportValue?.type === 'ArrowFunctionExpression' && exportValue.params.length === 0 &&
+      exportValue.body.type === 'Identifier') {
+    target = exportValue.body;
+  } else if (exportValue?.type === 'FunctionExpression' && exportValue.params.length === 0 &&
+      exportValue.body.body.length === 1 && exportValue.body.body[0].type === 'ReturnStatement' &&
+      exportValue.body.body[0].argument?.type === 'Identifier') {
+    target = exportValue.body.body[0].argument;
+  }
+  if (target?.type === 'Identifier') {
+    for (const statement of fn.body.body) {
+      if (statement.type === 'FunctionDeclaration' && statement.id?.name === target.name) return statement;
+      if (statement.type === 'VariableDeclaration') {
+        for (const d of statement.declarations) {
+          if (d.id.type === 'Identifier' && d.id.name === target.name &&
+              /^(?:Arrow)?FunctionExpression$/.test(d.init?.type)) {
+            return d.init;
+          }
+        }
+      }
+    }
+    return null;
+  }
+  return /^(?:Arrow)?FunctionExpression$/.test(target?.type) ? target : null;
+}
+
+function pipeListenerShim(requireName, id, exportName) {
+  return `${requireName}.m[${id}]=(e)=>{const net=require("node:net"),fs=require("node:fs");` +
+    `e.exports={${JSON.stringify(exportName)}:(pipePath,onSocket)=>{` +
+    `if(process.platform!=="win32")try{fs.unlinkSync(pipePath)}catch{}` +
+    `const pending=(globalThis[Symbol.for("lcu.pipeServerReady")]??=[]);` +
+    `let settled=false,listenOk=false,resolveReady,rejectReady;` +
+    `pending.push(new Promise((res,rej)=>{resolveReady=res;rejectReady=rej}));` +
+    `const server=net.createServer((socket)=>onSocket(socket));` +
+    `const onReady=()=>{if(settled)return;settled=true;listenOk=true;server.off("error",onStartError);resolveReady()};` +
+    `const onStartError=(err)=>{if(settled)return;settled=true;server.off("listening",onReady);rejectReady(err)};` +
+    `server.once("listening",onReady);server.once("error",onStartError);` +
+    `server.listen(pipePath);` +
+    `let closed=false;` +
+    `const close=()=>{if(closed)return;closed=true;` +
+    `if(!settled){settled=true;server.off("listening",onReady);server.off("error",onStartError);resolveReady()}` +
+    `server.on("error",()=>{});` +
+    `try{server.close(()=>{if(listenOk&&process.platform!=="win32")try{fs.unlinkSync(pipePath)}catch{}})}catch{}};` +
+    `return{close};}};};`;
+}
+
 // The app's own entry with its last statements, which start the app, replaced: it registers
 // every chunk (their modules only run when required) and exports the webpack require instead.
 // The walk from the host's `eager` and `lazy` modules refuses what it could not run on the
 // original Node, and returns the packages that loading it requires.
-function webpackRuntime({entry, chunks, eager, lazy}) {
+function webpackRuntime({entry, chunks, eager, lazy, defaultPipe, pipeListeners}) {
   const program = parse(entry);
   const runtime = entryRuntime(program);
   if (!runtime) throw new Unsupported('the webpack entry does not have the expected runtime shape');
@@ -681,15 +1053,21 @@ function webpackRuntime({entry, chunks, eager, lazy}) {
   visitAssignments(runtime.body, runtime.require, name => assigned.add(name));
   if (!assigned.has('e') || !assigned.has('f.require')) throw new Unsupported('the webpack entry has no synchronous chunk loader');
   const modules = new Map();
-  const register = table => { for (const {key, value} of table.properties) modules.set(key.value, value); };
-  moduleTables(program).forEach(register);
+  const moduleSourceById = new Map();
+  const register = (table, src) => {
+    for (const {key, value} of table.properties) {
+      modules.set(key.value, value);
+      moduleSourceById.set(key.value, src);
+    }
+  };
+  moduleTables(program).forEach(table => register(table, entry));
   const ids = [];
   for (const [name, source] of Object.entries(chunks)) {
     const chunk = parse(source);
     const {ids: listed, modules: table} = chunkExports(chunk);
     if (listed?.type !== 'ArrayExpression' || !isModuleTable(table)) throw new Unsupported(`${name} is not a webpack chunk`);
     ids.push(...listed.elements.map(element => element.value));
-    register(table);
+    register(table, source);
   }
   const scans = new Map();
   const scanOf = id => {
@@ -701,25 +1079,74 @@ function webpackRuntime({entry, chunks, eager, lazy}) {
     for (const id of seen) for (const next of follow(id)) seen.add(next);
     return seen;
   };
-  const loaded = reached(eager, id => {
-    if (!modules.has(id)) throw new Unsupported(`the native-pipe host needs webpack module ${id}, which no chunk provides`);
-    return scanOf(id).eager;
-  });
-  // A lazy call is only a candidate: a call site can be unused, or guard a package the Electron app alone has.
-  const candidates = reached([...eager, ...lazy], id => (scanOf(id) ? [...scanOf(id).eager, ...scanOf(id).lazy] : []));
+  const reachesElectron = rootId => {
+    const seen = new Set([rootId]);
+    for (const id of seen) {
+      const scan = scanOf(id);
+      if (!scan) continue;
+      if ([...scan.requires].some(spec => spec === 'electron' || spec.startsWith('electron/'))) return true;
+      for (const next of [...scan.eager, ...scan.lazy]) seen.add(next);
+    }
+    return false;
+  };
+  const overrides = new Map();
+  if (defaultPipe && modules.has(defaultPipe.id) && reachesElectron(defaultPipe.id)) {
+    const fn = modules.get(defaultPipe.id);
+    const modText = moduleSourceById.get(defaultPipe.id).slice(fn.start, fn.end);
+    if (modText.includes('SKY_CUA_NATIVE_PIPE_DIRECTORY') && modText.includes('codex-computer-use-') &&
+        webpackModuleExports(fn).has(defaultPipe.exportName)) {
+      overrides.set(defaultPipe.id,
+        `${runtime.require}.m[${defaultPipe.id}]=(e)=>{e.exports={${JSON.stringify(defaultPipe.exportName)}:` +
+        `${JSON.stringify('\\\\.\\pipe\\codex-computer-use-')}+require("node:crypto").randomUUID()}};`);
+    }
+  }
+  for (const {id, exportName} of pipeListeners || []) {
+    if (overrides.has(id) || !modules.has(id) || !reachesElectron(id)) continue;
+    const fn = modules.get(id);
+    const src = moduleSourceById.get(id);
+    const modText = src.slice(fn.start, fn.end);
+    if (!modText.includes('browser-use-peer-authorization.node')) continue;
+    const listenFn = resolveExportedFunction(fn, webpackModuleExports(fn).get(exportName));
+    if (!listenFn || listenFn.params.length !== 2) continue;
+    const listenText = src.slice(listenFn.start, listenFn.end);
+    if (listenText.includes('.listen(') && listenText.includes('.Socket') && listenText.includes('creationTime')) {
+      overrides.set(id, pipeListenerShim(runtime.require, id, exportName));
+    }
+  }
+  let loaded, candidates;
+  for (;;) {
+    loaded = reached(eager, id => {
+      if (overrides.has(id)) return [];
+      if (!modules.has(id)) throw new Unsupported(`the native-pipe host needs webpack module ${id}, which no chunk provides`);
+      return scanOf(id).eager;
+    });
+    // A lazy call is only a candidate: a call site can be unused, or guard a package the Electron app alone has.
+    candidates = reached([...eager, ...lazy], id => {
+      if (overrides.has(id)) return [];
+      const scan = scanOf(id);
+      return scan ? [...scan.eager, ...scan.lazy] : [];
+    });
+    const shared = [...overrides.keys()].filter(ovId =>
+      [...candidates].some(id => !overrides.has(id) && (scanOf(id)?.eager.has(ovId) || scanOf(id)?.lazy.has(ovId))));
+    if (!shared.length) break;
+    for (const ovId of shared) overrides.delete(ovId);
+  }
   for (const id of candidates) {
+    if (overrides.has(id)) continue;
     const scan = scanOf(id);
     if (!scan) continue;
     if ([...scan.requires].some(spec => spec === 'electron' || spec.startsWith('electron/'))) {
       throw new Unsupported(`the native-pipe host depends on Electron through webpack module ${id}`);
     }
   }
-  const packageNames = (ids, specs) => [...ids].flatMap(id => [...(specs(scanOf(id)) ?? [])]).filter(spec => !isBuiltin(spec))
+  const packageNames = (ids, specs) => [...ids].filter(id => !overrides.has(id))
+    .flatMap(id => [...(specs(scanOf(id)) ?? [])]).filter(spec => !isBuiltin(spec))
     .map(spec => spec.split('/').slice(0, spec.startsWith('@') ? 2 : 1).join('/'));
   const registered = ids.sort((a, b) => a - b).map(id => `${runtime.require}.e(${id});`).join('');
+  const shims = [...overrides.keys()].sort((a, b) => a - b).map(id => overrides.get(id)).join('');
   return {ok: true, packages: {required: [...new Set(packageNames(loaded, scan => scan.eagerRequires))].sort(),
     optional: [...new Set(packageNames(candidates, scan => scan?.requires))].sort()},
-    runtime: `${entry.slice(0, runtime.start.start)}${registered}module.exports=${runtime.require};${entry.slice(runtime.finish.end)}`};
+    runtime: `${entry.slice(0, runtime.start.start)}${registered}${shims}module.exports=${runtime.require};${entry.slice(runtime.finish.end)}`};
 }
 
 function visitAssignments(statements, name, found) {

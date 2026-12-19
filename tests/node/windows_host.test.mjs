@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, readdirSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -63,8 +63,7 @@ const webpackMembers = (host = webpackHost(), extra = {}) => ({
 
 const factory = (body, prelude = '') => `${prelude}\nfunction Kne(${OPTIONS}){${body};return {closeActiveTurn(){},nativePipeDirectory}}\n`;
 
-function fixture(t) {
-  const base = temporary(t);
+function fixture(t, base = temporary(t)) {
   const app = join(base, 'original');
   const archive = join(app, 'app/resources/app.asar');
   const members = (main, extra = {}) => ({ [MAIN]: main,
@@ -498,4 +497,116 @@ console.log(JSON.stringify({first, second, handlers, ended, written}));`;
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(JSON.parse(result.stdout), { first: 'setup', second: 'execute', handlers: 1, ended: true,
     written: '{"session_id":"session","turn_id":"turn"}\n' });
+});
+
+test('an inlined webpack factory with Electron pipe helpers extracts cleanly and runs over Node net', async (t) => {
+  // The absolute client path includes the UUID pipe name and must fit macOS sockaddr_un.
+  const base = process.platform === 'win32' ? temporary(t) : mkdtempSync('/tmp/lcu-ipc-');
+  if (process.platform !== 'win32') t.after(() => rmSync(base, { recursive: true, force: true }));
+  const f = fixture(t, base);
+  const rspackRuntime = runtime(ENTRY_TABLE).replace(
+    'r.d=(e,t)=>{for(var n in t)r.o(t,n)&&!r.o(e,n)&&Object.defineProperty(e,n,{enumerable:!0,get:t[n]})}',
+    'r.d=(e,t,n)=>{var s=(t,n)=>{for(var a in t)r.o(t,a)&&!r.o(e,a)&&Object.defineProperty(e,a,{enumerable:!0,[n]:t[a]})};s(t,"get"),s(n,"value")}',
+  );
+  const inlinedChunk = (body = '', cbArgs = 'socket') => `exports.ids=[1],exports.modules={500(e,t,r){"use strict";r.d(t,{run:()=>boot});` +
+    'var p=r(10),d=r(40),dp=r(50),pl=r(60);const LIMIT=3;' +
+    'function boot(){return r(20).app.whenReady()}' +
+    'function start(){const outer=1;return function({getCodexCliPath:g,nativePipeDirectory:dir=dp.D,windowsHelperPath:i,windowsHelperTransportModulePath:a}){' +
+    `let server=pl.l(dir,(${cbArgs})=>{socket.on("data",chunk=>{socket.write(Buffer.concat([Buffer.from("ok:"),chunk]))})});` +
+    `return {pipePath:dir,closeActiveTurn:async()=>false,dispose:async()=>{server.close()},probe:p.basename("x/y.txt")+d.a+LIMIT+":"+g()${body}};` +
+    '}({getCodexCliPath:()=>"c",windowsHelperPath:"h",windowsHelperTransportModulePath:"t"})}}};';
+  const defaultPipeChunk = 'exports.ids=[4],exports.modules={50(e,t,r){"use strict";var x=r(20);' +
+    'const pipe="\\\\\\\\.\\\\pipe\\\\codex-computer-use-default",flag="SKY_CUA_NATIVE_PIPE_DIRECTORY";r.d(t,{},{D:pipe,flag,x})}};';
+  const pipeListenerChunk = (marker = 'browser-use-peer-authorization.node') =>
+    'exports.ids=[5],exports.modules={60(e,t,r){"use strict";r.d(t,{l:()=>listen});var net=require("node:net"),elec=r(20);' +
+    `const addon=${JSON.stringify(marker)};function listen(pipePath,onSocket){const s=new net.Socket();elec.app;` +
+    'return {creationTime:"123",close:()=>s.destroy(),listen:()=>addon.listen(pipePath,onSocket)}}}};';
+  const buildMembers = (host = inlinedChunk(), extra = {}) => webpackMembers(host, {
+    [WEBPACK_ENTRY]: rspackRuntime,
+    [`${LOCATION}early-bootstrap-4-h.js`]: defaultPipeChunk,
+    [`${LOCATION}early-bootstrap-5-h.js`]: pipeListenerChunk(),
+    ...extra,
+  });
+
+  const members = buildMembers();
+  const plan = f.plan(members);
+  assert.equal(plan.factory, '<inlined>');
+  assert.ok(!plan.module.includes('whenReady') && !plan.module.includes('outer'));
+  const entry = f.extract(members);
+  const derived = join(entry, '..');
+
+  // Verify direct factory invocation (both explicit socket path and defaultPipe fallback).
+  const directPipe = process.platform === 'win32' ? `\\\\.\\pipe\\lcu-test-direct-${randomUUID()}` : join(f.base, 'direct.sock');
+  const probeScript = write(join(f.base, 'inlined-probe.cjs'), `const Module=require('node:module'),net=require('node:net');
+const resolve=Module._resolveFilename;
+Module._resolveFilename=function(request,...rest){if(request==='electron'||request.startsWith('electron/'))throw new Error('blocked electron');return resolve.call(this,request,...rest);};
+const factory=require(process.argv[2]);
+(async()=>{
+  const host=await factory({getCodexCliPath:()=>'cli',nativePipeDirectory:process.argv[3],windowsHelperPath:'h',windowsHelperTransportModulePath:'t'});
+  const echoed=await new Promise((res,rej)=>{const c=net.createConnection(process.argv[3],()=>c.write('hi'));c.on('data',d=>{c.end();res(d.toString());});c.on('error',rej);});
+  const closed=await host.closeActiveTurn({sessionId:'s',turnId:'t'});
+  await host.dispose();
+  const def=await factory({getCodexCliPath:()=>'cli',windowsHelperPath:'h',windowsHelperTransportModulePath:'t'});
+  const defPipe=def.pipePath;
+  await def.dispose();
+  console.log(JSON.stringify({probe:host.probe,echoed,closed,defPipe}));
+})().catch(e=>{console.error(e);process.exit(1);});\n`);
+  const directRes = spawnSync(NODE, [probeScript, join(derived, GENERATED), directPipe], { cwd: f.base, encoding: 'utf8', env: minimalEnv() });
+  assert.equal(directRes.status, 0, directRes.stderr);
+  const directOut = JSON.parse(directRes.stdout);
+  assert.equal(directOut.probe, 'y.txt:package:3:cli');
+  assert.equal(directOut.echoed, 'ok:hi');
+  assert.equal(directOut.closed, false);
+  assert.match(directOut.defPipe, /^\\\\\.\\pipe\\codex-computer-use-/);
+
+  // Verify full windows-pipe-host.cjs startup, pipe readiness, and shutdown.
+  const host = await startOriginalHost({
+    node: NODE, entry, helper: write(join(f.base, 'helper.exe')), transport: write(join(f.base, 'transport.js')),
+    env: { ...minimalEnv(), CODEX_CLI_PATH: 'cli' },
+  });
+  try {
+    const target = process.platform === 'win32' ? host.pipe : join(derived, host.pipe);
+    const pong = await new Promise((res, rej) => {
+      const c = net.createConnection(target, () => c.write('ping'));
+      c.on('data', d => { c.end(); res(d.toString()); });
+      c.on('error', rej);
+    });
+    assert.equal(pong, 'ok:ping');
+  } finally {
+    await stopOriginalHost(host.child);
+  }
+  assert.equal(host.child.exitCode, 0);
+
+  // Negative cases: fail closed on captured locals, shadowed globals, extra refs, peerPid reads, bad markers, and shared modules.
+  f.layoutError(buildMembers(inlinedChunk(',outer')), /captures enclosing local binding outer/);
+  f.layoutError(buildMembers(inlinedChunk().replace('const outer=1;', 'const LIMIT=9;')), /captures enclosing local binding LIMIT/);
+  f.layoutError(buildMembers(inlinedChunk('+dp.flag')), /depends on Electron/);
+  f.layoutError(buildMembers(inlinedChunk('', 'socket,peerPid')), /depends on Electron/);
+  f.layoutError(buildMembers(inlinedChunk('+server.creationTime')), /depends on Electron/);
+  f.layoutError(buildMembers(inlinedChunk('+server["creationTime"]')), /depends on Electron/);
+  f.layoutError(buildMembers(inlinedChunk().replace('server.close()', 'const alias=server;alias.close()')), /depends on Electron/);
+  f.layoutError(buildMembers(inlinedChunk().replace('let server=', 'let {creationTime,close}=').replace('server.close()', 'close()')), /depends on Electron/);
+  f.layoutError(buildMembers(inlinedChunk().replace('(socket)=>{socket.on("data",chunk=>{socket.write', '(...args)=>{args[0].on("data",chunk=>{args[0].write')), /depends on Electron/);
+  f.layoutError(buildMembers(inlinedChunk().replace('(socket)=>{', 'function(socket){arguments.length;')), /depends on Electron/);
+  f.layoutError(buildMembers(undefined, { [`${LOCATION}early-bootstrap-5-h.js`]: pipeListenerChunk('unrelated-addon.node') }), /depends on Electron/);
+  f.layoutError(buildMembers(inlinedChunk(',x:pl2.l(dir,(s,peerPid)=>peerPid)').replace('pl=r(60);', 'pl=r(60),pl2=r(60);')), /depends on Electron/);
+  f.layoutError(buildMembers(inlinedChunk(',x:r(50).flag')), /depends on Electron/);
+  f.layoutError(buildMembers(inlinedChunk(',x:r(Number(50)).flag')), /depends on Electron/);
+  f.layoutError(buildMembers(inlinedChunk(',x:r.apply(null,[60])')), /depends on Electron/);
+  assert.equal(f.plan(buildMembers(inlinedChunk(',lazy:()=>r.bind(r,40)'))).factory, '<inlined>');
+  f.layoutError(buildMembers(undefined, { [`${LOCATION}early-bootstrap-2-h.js`]: '"use strict";exports.ids=[2],exports.modules={40:(e,t,r)=>{e.exports={a:r(60)}}};' }),
+    /depends on Electron/);
+
+  // Listen failure in the shimmed server rejects entry startup cleanly.
+  const badPath = join(f.base, 'missing-dir', 'bad.sock');
+  const failingEntry = fixture(t).extract(buildMembers(inlinedChunk().replace('pl.l(dir,', `pl.l(${JSON.stringify(badPath)},`)));
+  const failRes = spawnSync(NODE, [failingEntry], {
+    cwd: join(failingEntry, '..'), encoding: 'utf8', timeout: 10000,
+    env: { ...minimalEnv(), CODEX_CLI_PATH: 'cli', LCU_WRE_HELPER_PATH: 'helper.exe', LCU_WRE_TRANSPORT_PATH: 'transport.js' },
+  });
+  assert.ifError(failRes.error);
+  assert.equal(failRes.signal, null);
+  assert.equal(failRes.status, 1, failRes.stderr);
+  assert.match(failRes.stderr, /listen [A-Z]+: .*bad\.sock/);
+  assert.equal(failRes.stdout, '');
 });

@@ -17,6 +17,11 @@ async function start() {
     windowsHelperPath: helper,
     windowsHelperTransportModulePath: transport,
   });
+  const pending = globalThis[Symbol.for('lcu.pipeServerReady')];
+  if (Array.isArray(pending) && pending.length) {
+    try { await Promise.all(pending.splice(0)); }
+    catch (error) { await host.dispose(); throw error; }
+  }
   let lifetime;
   try { lifetime = await startLifetimeSignal(ids => host.closeActiveTurn(ids)); }
   catch (error) { await host.dispose(); throw error; }
