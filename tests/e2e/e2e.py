@@ -495,6 +495,8 @@ NEW_HARNESSES = {
     'junie': '.junie/',
     # Antigravity (docs/ADAPTERS.md#antigravity): `--agent all` includes it; setup only writes its files, no command runs.
     'antigravity': '.gemini/',
+    # MiniMax Code (docs/ADAPTERS.md#minimax-code): `--agent all` includes it; setup only writes its files, no command runs.
+    'mcode': '.minimax/',
     'devin': '.config/devin/',
 }
 
