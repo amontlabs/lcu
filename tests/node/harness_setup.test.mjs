@@ -23,6 +23,7 @@ function fixture(t, releaseName = 'release') {
   write(join(release, 'adapters/dsh/plugin.mjs'), 'export function apply() {}');
   write(join(release, 'adapters/junie.mjs'), '// relay');
   write(join(release, 'adapters/antigravity.mjs'), '// relay');
+  write(join(release, 'adapters/mcode.mjs'), '// relay');
   write(join(release, 'adapters/devin.mjs'), '// relay');
   const tools = join(root, 'tools');
   write(join(tools, 'node/bin/node'), '#!/bin/sh\n', 0o755);
@@ -538,4 +539,56 @@ test('Grok installs its local plugin once, refreshes its launch paths and protec
   plugins[0].source = join(f.home, 'someone-else');
   assert.match((await f.configure('grok', { env, run }))[0][2], /Another Grok plugin/);
   assert.deepEqual(files(source), registered);
+});
+
+test('MiniMax Code registers the default profile once, preserving other servers and hooks', async t => {
+  const f = fixture(t, 'release with spaces');
+  const mcp = join(f.home, '.minimax/mcp.json');
+  const hooks = join(f.home, '.minimax/hooks.json');
+  const other = { command: 'keep-me' };
+  const group = { hooks: [{ type: 'command', command: 'true' }] };
+  write(mcp, JSON.stringify({ mcpServers: { other } }));
+  write(hooks, JSON.stringify({ enabled: true, hooks: { Stop: [group] } }));
+  assert.deepEqual(await f.configure('mcode'), []);
+  const first = files(f.home);
+  assert.deepEqual(JSON.parse(readFileSync(mcp)).mcpServers, {
+    other, lcu: { command: join(f.tools, 'node/bin/node'), args: [join(f.release, 'adapters/mcode.mjs'), ...f.command],
+      enabled: true, type: 'stdio', timeout: 120000 },
+  });
+  const events = JSON.parse(readFileSync(hooks)).hooks;
+  assert.deepEqual(events.Stop[0], group);
+  assert.equal(events.PreToolUse[0].matcher, 'mcp__lcu__js|mcp__lcu__js_reset');
+  for (const event of ['PreToolUse', 'UserPromptSubmit', 'Stop', 'SessionEnd']) {
+    assert.match(events[event].at(-1).hooks[0].command, /^exec .*mcode\.mjs' --hook$/);
+  }
+  assert.deepEqual(await f.configure('mcode'), []);
+  assert.deepEqual(files(f.home), first);
+});
+
+test('MiniMax Code does not enable disabled hooks, overwrite a different relay or partially register', async t => {
+  const f = fixture(t);
+  const hooks = join(f.home, '.minimax/hooks.json');
+  const mcp = join(f.home, '.minimax/mcp.json');
+  for (const config of [{ enabled: false }, { enabled: true, hooks: { Stop: [{}] } },
+    { enabled: true, hooks: { Stop: [{ hooks: Array(61).fill({ type: 'command', command: 'true' }) }] } }]) {
+    write(hooks, JSON.stringify(config));
+    assert.equal((await f.configure('mcode')).length, 1);
+    assert.equal(existsSync(mcp), false);
+    assert.deepEqual(JSON.parse(readFileSync(hooks)), config);
+  }
+  write(hooks, '{"enabled":true}');
+  write(mcp, '{"mcpServers":{"lcu":{"command":"mine"}}}');
+  const before = files(f.home);
+  assert.equal((await f.configure('mcode')).length, 1);
+  assert.deepEqual(files(f.home), before);
+});
+
+test('MiniMax Code setup accepts the CLI flag and refuses project scope before writing files', async t => {
+  const f = fixture(t);
+  override(t, setup.seams, 'account', () => ({ name: 'fixture', uid: process.getuid(), gid: process.getgid(), home: f.home }));
+  const check = (...args) => setup.validate(setup.parse(['--user', 'fixture', '--agent', 'mcode', ...args]));
+  assert.doesNotThrow(() => check());
+  assert.throws(() => check('--scope', 'project', '--project', f.project), /MiniMax Code requires --scope user/);
+  assert.equal((await f.configure('mcode', { scope: 'project' })).length, 1);
+  assert.equal(existsSync(join(f.home, '.minimax')), false);
 });

@@ -58,7 +58,7 @@ def linked_verification_records(source):
     return {path for path in linked_docs(source) if path.parent == verification}
 
 
-OWNER_AUTH = 'lcu-owner-auth'
+MAC_HELPERS = ('lcu-owner-auth', 'lcu-mcode-approval')
 
 # lcu/ modules that ship on one platform only; every other module ships everywhere.
 PLATFORM_MODULES = {
@@ -77,16 +77,13 @@ SHIPPED_SCRIPTS = {
 }
 
 
-def build_owner_auth(destination):
-    """Compile LCU's own owner-authentication helper (used by `lcu apps`) for this Mac.
-
-    The helper is ad-hoc signed (swiftc's linker signs it); it is LCU's code, not an OpenAI binary.
-    """
+def build_mac_helper(destination):
+    """Compile and ad-hoc sign an LCU-owned Swift helper on the build Mac."""
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(['swiftc', '-O', str(SOURCE / 'scripts/native' / (OWNER_AUTH + '.swift')),
+    subprocess.run(['swiftc', '-O', str(SOURCE / 'scripts/native' / (destination.name + '.swift')),
                     '-o', str(destination)], check=True, timeout=300)
-    subprocess.run(['codesign', '--force', '--sign', '-', '--identifier', 'org.amontlabs.lcu-owner-auth',
+    subprocess.run(['codesign', '--force', '--sign', '-', '--identifier', f'org.amontlabs.{destination.name}',
                     str(destination)], check=True, timeout=60,
                    capture_output=True)
     os.chmod(destination, 0o755)
@@ -141,7 +138,8 @@ def build(output, package=None, *, target='linux', app=None):
                     not (target == 'windows' and path.name in POSIX_MODULES):
                 shutil.copy2(path, release / 'lcu' / path.name)
         if target == 'darwin':
-            build_owner_auth(release / 'bin' / OWNER_AUTH)
+            for helper in MAC_HELPERS:
+                build_mac_helper(release / 'bin' / helper)
         elif target == 'windows':
             # The pinned acorn parser the Windows host analyzer uses (see docs/PROVENANCE.md).
             shutil.copytree(SOURCE / 'lcu/vendor/acorn', release / 'lcu/vendor/acorn')
