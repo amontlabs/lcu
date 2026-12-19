@@ -473,3 +473,52 @@ export function configureGrok(home, command, node, release, { scope, env }) {
     'hook.sh': run('--hook'),
   }, pkg => installed ? grok('enable', name) : grok('install', pkg, '--trust'));
 }
+
+// MiniMax Code's default user profile. Project hooks require separate opt-in and cannot register the server.
+export function configureMcode(home, command, node, release, { scope = 'user' } = {}) {
+  if (scope !== 'user') throw new Error('MiniMax Code requires --scope user.');
+  if (process.platform === 'win32') throw new Error('MiniMax Code is not supported on Windows yet.');
+  const adapter = join(release, 'adapters/mcode.mjs');
+  if (!existsSync(adapter)) throw new Error(`LCU MiniMax Code relay missing: ${adapter}`);
+  const mcpPath = join(home, '.minimax/mcp.json');
+  const hooksPath = join(home, '.minimax/hooks.json');
+  const before = readFile(mcpPath);
+  const hooksBefore = readFile(hooksPath);
+  const mcp = parseJson(before);
+  const config = hooksBefore === null ? { enabled: true } : parseJson(hooksBefore);
+  if (!isObject(mcp)) throw new Error(`Expected an object in ${mcpPath}`);
+  if (!isObject(config) || config.enabled !== true) {
+    throw new Error(`MiniMax Code user hooks are disabled. Review and enable them first: ${hooksPath}`);
+  }
+  const servers = member(mcp, 'mcpServers', {}, `Invalid mcpServers in ${mcpPath}`);
+  const existing = servers.lcu;
+  if (existing !== undefined && (!isObject(existing) || existing.type !== 'stdio' ||
+      existing.enabled !== true || !Array.isArray(existing.args) ||
+      typeof existing.args[0] !== 'string' || !existing.args[0].endsWith('/adapters/mcode.mjs'))) {
+    throw new Error(`Refusing to replace an unrelated or disabled lcu server in ${mcpPath}`);
+  }
+  servers.lcu = { timeout: 120000, ...existing, type: 'stdio', command: String(node), args: [adapter, ...command], enabled: true };
+  const hooks = member(config, 'hooks', {}, `Invalid hooks in ${hooksPath}`);
+  const hookCommand = `exec ${shellQuote(String(node))} ${shellQuote(adapter)} --hook`;
+  for (const event of ['PreToolUse', 'UserPromptSubmit', 'Stop', 'SessionEnd']) {
+    const groups = member(hooks, event, [], `Invalid ${event} in ${hooksPath}`);
+    const kept = [];
+    for (const group of groups) {
+      if (!isObject(group) || !Array.isArray(group.hooks)) throw new Error(`Invalid ${event} group in ${hooksPath}`);
+      const other = group.hooks.filter(handler => {
+        if (handler?.type !== 'command' || handler.name !== 'LCU MiniMax Code' ||
+            !/^exec .*\/adapters\/mcode\.mjs'? --hook$/.test(handler.command)) return true;
+        if (handler.enabled === false) throw new Error(`LCU ${event} hook disabled in ${hooksPath}`);
+        return false;
+      });
+      if (other.length || !group.hooks.length) kept.push({ ...group, hooks: other });
+    }
+    const handler = { type: 'command', name: 'LCU MiniMax Code', command: hookCommand, timeout: event === 'SessionEnd' ? 3 : 10 };
+    kept.push(event === 'PreToolUse' ? { matcher: 'mcp__lcu__js|mcp__lcu__js_reset', hooks: [handler] } : { hooks: [handler] });
+    hooks[event] = kept;
+  }
+  const count = Object.values(hooks).flat().reduce((n, group) => n + group.hooks.length, 0);
+  if (count > 64 || Buffer.byteLength(json(config)) > 256 * 1024) throw new Error(`MiniMax Code hook limit exceeded: ${hooksPath}`);
+  applyChanges([change(mcpPath, before, json(mcp)), change(hooksPath, hooksBefore, json(config))]);
+  return { mcpPath, hooksPath };
+}

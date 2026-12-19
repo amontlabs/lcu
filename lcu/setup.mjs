@@ -15,7 +15,7 @@ import { install as installApprovalMod } from './claude_mod.mjs';
 import { install as hideHostOnlyTools } from './claude_visibility.mjs';
 import { accountHome, isFile, lstat, real, shellQuote } from './fsutil.mjs';
 import { approvalNote, question as crossTurnQuestion, readCrossTurn, setCrossTurn } from './cross_turn.mjs';
-import { configureAntigravity, configureDevin, configureDsh, configureGrok, configureHermes, configureJunie, configureOmp, devinConfigRoot, DSH_DEFAULT_PROFILE, dshExecutable, validDshProfile } from './harness_setup.mjs';
+import { configureAntigravity, configureDevin, configureDsh, configureGrok, configureHermes, configureJunie, configureMcode, configureOmp, devinConfigRoot, DSH_DEFAULT_PROFILE, dshExecutable, validDshProfile } from './harness_setup.mjs';
 import { withLock } from './lock.mjs';
 import { ask, say, warn } from './terminal.mjs';
 
@@ -47,6 +47,7 @@ export const CLIENTS = {
   antigravity: { label: 'Antigravity', executable: 'agy',
     detectPath: ['.gemini/antigravity', '.gemini/antigravity-cli', '.gemini/antigravity-ide', '.gemini/config'], mcpAgent: '',
     platforms: ['darwin', 'linux'] },
+  mcode: { label: 'MiniMax Code', executable: 'mcode', detectPath: '.minimax', mcpAgent: '', platforms: ['darwin', 'linux'] },
   // Devin's config directory follows XDG_CONFIG_HOME (devinConfigRoot), so detect() resolves it per environment.
   devin: { label: 'Devin', executable: 'devin', mcpAgent: '', platforms: ['darwin', 'linux'] },
 };
@@ -61,7 +62,7 @@ export const ALIASES = { claude: 'claude-code', 'oh-my-pi': 'omp', 'hermes-agent
 const NEEDS_BINARY = ['pi', 'omp', 'hermes', 'dsh', 'grok'];
 // Native harness plugins are profile-scoped, and Junie reads hooks only from the user's config; project scope is
 // unsupported.
-const USER_ONLY_AGENTS = ['omp', 'hermes', 'dsh', 'junie', 'grok'];
+const USER_ONLY_AGENTS = ['omp', 'hermes', 'dsh', 'junie', 'grok', 'mcode'];
 
 // Shell and Windows command-line quoting for the commands LCU prints and registers.
 export const shellJoin = (args) => args.map(shellQuote).join(' ');
@@ -586,6 +587,15 @@ export async function configure(names, home, command, toolsRoot, releaseRoot,
       applyApproval(name);
       continue;
     }
+    if (name === 'mcode') {
+      try {
+        const { mcpPath, hooksPath } = configureMcode(home, command, node, releaseRoot, { scope });
+        say(`MiniMax Code: MCP server registered in ${mcpPath}; turn hooks in ${hooksPath}.`);
+      } catch (error) {
+        fail(name, 'MCP', error);
+      }
+      continue;
+    }
     if (name === 'devin') {
       try {
         const { mcpPath, hooksPath } = configureDevin(home, command, node, releaseRoot, { scope, project, env });
@@ -939,6 +949,7 @@ export function validate(args) {
 const agentScopes = (name) => (USER_ONLY_AGENTS.includes(name) ? 'user' : 'user, project');
 
 function validateAgentScope(names, scope) {
+  if (scope === 'project' && names.includes('mcode')) throw new Error('MiniMax Code requires --scope user.');
   if (scope === 'project' && names.some((name) => USER_ONLY_AGENTS.includes(name))) {
     throw new Error('Oh My Pi, Hermes, DeepSeek Harness and Grok native plugins are profile-scoped, and Junie reads hooks only from ~/.junie/config.json. Use --scope user with the intended profile; project scope is not supported.');
   }
@@ -1305,6 +1316,9 @@ async function registerLocked(args, account, home, names, missing, register, pat
         return 'cancelled';
       }
     }
+  }
+  if (names.includes('mcode') && !args.export) {
+    warn('MiniMax Code: default user profile only. Tool permissions are unchanged. On macOS, approvals via lcu apps allow apply to all agents until revoked.');
   }
   if (names.includes('devin') && !args.export) {
     warn(DEVIN_APPROVAL_WARNING);
