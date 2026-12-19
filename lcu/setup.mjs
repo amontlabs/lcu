@@ -1318,7 +1318,7 @@ async function registerLocked(args, account, home, names, missing, register, pat
     }
   }
   if (names.includes('mcode') && !args.export) {
-    warn('MiniMax Code: default user profile only. Tool permissions are unchanged. On macOS, approvals via lcu apps allow apply to all agents until revoked.');
+    warn('MiniMax Code: default user profile only. Tool permissions are unchanged. The macOS fallback dialog offers temporary access only.');
   }
   if (names.includes('devin') && !args.export) {
     warn(DEVIN_APPROVAL_WARNING);

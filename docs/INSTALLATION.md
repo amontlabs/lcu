@@ -168,7 +168,7 @@ On Linux with an explicit graphical session environment instead of XFCE discover
 
 Setup writes the `lcu` server in `~/.minimax/mcp.json` and four command hooks in `~/.minimax/hooks.json`. These run as your user and apply to the default profile, including conversations outside this project. Review existing user hooks before enabling them. Setup leaves disabled configurations and conflicting `lcu` entries alone. If you previously configured a different relay, back up both files and move that server entry aside before switching. To undo, remove only the new `lcu` server and the four handlers named `LCU MiniMax Code`, then restore any previous entry.
 
-MCode CLI may not show an app approval form. On macOS, `lcu apps allow <App>` grants access to all agents until revoked with `lcu apps revoke <App>`. See [MiniMax Code](ADAPTERS.md#minimax-code) for limitations and test coverage.
+On macOS, when the CLI cannot show a native-app approval form, a local dialog lets you decline, allow once or allow for this conversation when offered. Return declines. Escape, Command-W or 110 seconds without a choice cancel the request. The dialog cannot grant permanent access. Existing app grants still apply. See [MiniMax Code](ADAPTERS.md#minimax-code) for limitations and test coverage.
 
 For Devin (experimental, macOS and Linux; Linux has not been run live), install and authenticate Devin CLI yourself, then run:
 
