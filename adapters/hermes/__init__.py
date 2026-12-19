@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+from collections import OrderedDict
 import contextvars
 import importlib
 import json
@@ -361,85 +362,134 @@ def register(ctx) -> None:
 
     active_turns: dict[str, str] = {}
     pending_cleanups: dict[tuple[str, str], str] = {}
+    prepared_turns: OrderedDict[str, str] = OrderedDict()
+    max_prepared_sessions = 1024
+    prepared_lock = threading.Lock()
     turn_lock = threading.Lock()
     owner_session: str | None = None
     # Set when a handoff reconnect failed or found changed descriptors or instructions: the bridge then
     # holds no runtime or a changed one, so every session, the previous owner included, must reconnect first.
     handoff_refused = False
-    # Fallback sessions whose first turn was refused before receiving the instructions.
-    uninstructed_sessions: set[str] = set()
+    handoff_in_progress = False
+    in_flight_calls = 0
     active_tool_identity = contextvars.ContextVar("lcu_hermes_active_tool_identity", default=None)
 
     def inject_original_context(session_id="", turn_id="", is_first_turn=False, **kwargs):
         del kwargs
         if not isinstance(session_id, str) or not session_id or not isinstance(turn_id, str) or not turn_id:
             return "LCU is unavailable for this Hermes turn because the host did not provide exact session and turn IDs."
-        refusal = admit_turn(session_id, turn_id)
-        with turn_lock:
-            first_delivery = inject_on_first_turn and (is_first_turn is True or session_id in uninstructed_sessions)
-            if refusal is not None:
-                # Hermes replays a refused first message without the instructions; send them on
-                # this session's first admitted turn instead.
-                if first_delivery:
-                    uninstructed_sessions.add(session_id)
-                return refusal
-            uninstructed_sessions.discard(session_id)
-        # Lifecycle only: Hermes appends returned text to the user message and replays it on every
-        # later turn, so success returns nothing unless the fallback above is in use.
-        return context_text if first_delivery else None
+        # Record this turn as prepared without claiming the shared runtime. Non-CUA
+        # sessions and turns stay out of each other's way until a tool is called.
+        with prepared_lock:
+            prepared_turns[session_id] = turn_id
+            prepared_turns.move_to_end(session_id)
+            while len(prepared_turns) > max_prepared_sessions:
+                prepared_turns.popitem(last=False)
+        # Fixed instructions are registered once in the system prompt. Older hosts
+        # receive them only on the first turn; ordinary turns own nothing.
+        return context_text if inject_on_first_turn and is_first_turn is True else None
 
-    def admit_turn(session_id, turn_id):
-        """Make this turn the runtime's active turn, or return why LCU is unavailable for it."""
-        nonlocal connected, owner_session, handoff_refused
+    def acquire_runtime(session_id, turn_id):
+        """Claim the shared runtime for an actual CUA tool call and increment in_flight_calls.
+
+        Returns an error message if the runtime cannot be acquired; otherwise the caller
+        must decrement in_flight_calls under turn_lock in a finally block.
+        """
+        nonlocal connected, owner_session, handoff_refused, handoff_in_progress, in_flight_calls
+        with prepared_lock:
+            is_prepared = prepared_turns.get(session_id) == turn_id
+        if not is_prepared:
+            return ("LCU rejected this call because this Hermes session and turn did not receive "
+                    "the original runtime instructions and descriptors.")
+
         with turn_lock:
+            if (owner_session is not None and owner_session != session_id and
+                    (active_turns or in_flight_calls > 0)):
+                return "LCU is unavailable because another Hermes session still owns the original Computer Use runtime."
+            if handoff_in_progress:
+                return "LCU is unavailable because another Hermes session still owns the original Computer Use runtime."
+            # Fast path: same owner, same active turn, clean state.
+            if (owner_session == session_id and active_turns.get(session_id) == turn_id and
+                    not pending_cleanups and not handoff_refused):
+                in_flight_calls += 1
+                return None
+            # Slow path: serialize lifecycle/handoff transitions without holding turn_lock across I/O.
+            handoff_in_progress = True
             previous_turn = active_turns.get(session_id)
-            if previous_turn and previous_turn != turn_id:
+            if previous_turn == turn_id:
+                previous_turn = None
+            stale = list(pending_cleanups.items())
+            needs_reconnect = handoff_refused or (owner_session is not None and owner_session != session_id)
+            baseline_connected = connected
+
+        try:
+            if previous_turn:
                 try:
                     result = bridge.request("turnEnded", sessionId=session_id, turnId=previous_turn,
                                             event="Interrupt")
                     if result.get("isError"):
                         raise RuntimeError(_result_for_hermes(result))
-                    active_turns.pop(session_id, None)
+                    with turn_lock:
+                        if active_turns.get(session_id) == previous_turn:
+                            active_turns.pop(session_id, None)
                 except Exception as exc:
-                    pending_cleanups[(session_id, previous_turn)] = "Interrupt"
-                    active_turns.pop(session_id, None)
+                    with turn_lock:
+                        pending_cleanups[(session_id, previous_turn)] = "Interrupt"
+                        if active_turns.get(session_id) == previous_turn:
+                            active_turns.pop(session_id, None)
                     return f"LCU is unavailable because cleanup for prior turn {previous_turn} failed: {exc}"
-            stale = list(pending_cleanups.items())
+
             for (pending_session, pending_turn), event in stale:
                 try:
                     result = bridge.request("turnEnded", sessionId=pending_session, turnId=pending_turn, event=event)
                     if result.get("isError"):
                         raise RuntimeError(_result_for_hermes(result))
-                    pending_cleanups.pop((pending_session, pending_turn), None)
+                    with turn_lock:
+                        pending_cleanups.pop((pending_session, pending_turn), None)
                 except Exception as exc:
                     return f"LCU is unavailable because cleanup for prior turn {pending_turn} failed: {exc}"
-            if handoff_refused or (owner_session is not None and owner_session != session_id):
-                if active_turns:
-                    return "LCU is unavailable because another Hermes session still owns the original Computer Use runtime."
+
+            reconnected = None
+            if needs_reconnect:
+                with turn_lock:
+                    if active_turns or in_flight_calls > 0:
+                        return "LCU is unavailable because another Hermes session still owns the original Computer Use runtime."
+                    # Mark before closing so a failed reconnect must be retried even by the former owner.
+                    handoff_refused = True
                 try:
                     bridge.request("close")
-                    reconnected = bridge.request("connect", command=bridge.command)
+                    candidate = bridge.request("connect", command=bridge.command)
                     # The session prompt already holds the instructions; they and the tool
                     # schemas must stay those of the connected runtime.
-                    if (reconnected.get("tools") != connected.get("tools") or
-                            reconnected.get("instructions") != connected.get("instructions")):
-                        handoff_refused = True
+                    if (candidate.get("tools") != baseline_connected.get("tools") or
+                            candidate.get("instructions") != baseline_connected.get("instructions")):
                         return ("LCU is unavailable because the original tool descriptors or instructions "
                                 "changed during Hermes session handoff.")
+                    reconnected = candidate
+                except Exception as exc:
+                    with turn_lock:
+                        owner_session = None
+                    return f"LCU could not reconnect the original runtime for this Hermes session: {exc}"
+
+            with turn_lock:
+                if reconnected is not None:
                     connected = reconnected
                     handoff_refused = False
-                except Exception as exc:
-                    owner_session = None
-                    handoff_refused = True
-                    return f"LCU could not reconnect the original runtime for this Hermes session: {exc}"
-            owner_session = session_id
-            active_turns[session_id] = turn_id
-        return None
+                owner_session = session_id
+                active_turns[session_id] = turn_id
+                in_flight_calls += 1
+            return None
+        finally:
+            with turn_lock:
+                handoff_in_progress = False
 
     def on_session_end(session_id="", turn_id="", interrupted=False, failed=False, **kwargs):
         del kwargs
         if not isinstance(session_id, str) or not session_id:
             return
+        with prepared_lock:
+            if not turn_id or prepared_turns.get(session_id) == turn_id:
+                prepared_turns.pop(session_id, None)
         with turn_lock:
             active = active_turns.get(session_id)
             if isinstance(turn_id, str) and turn_id:
@@ -450,11 +500,11 @@ def register(ctx) -> None:
             exact_turn = turn_id if isinstance(turn_id, str) and turn_id else active
             if exact_turn is None:
                 exact_turn = next((turn for (session, turn) in pending_cleanups if session == session_id), None)
+            pending_event = pending_cleanups.get((session_id, exact_turn)) if exact_turn else None
         if not exact_turn:
             return
         event = "Interrupt" if interrupted or failed else "Stop"
         try:
-            pending_event = pending_cleanups.get((session_id, exact_turn))
             result = bridge.request("turnEnded", sessionId=session_id, turnId=exact_turn,
                                     event=pending_event or event)
             if result.get("isError"):
@@ -468,7 +518,7 @@ def register(ctx) -> None:
                 pending_cleanups[(session_id, exact_turn)] = pending_event or event
                 if active_turns.get(session_id) == exact_turn:
                     active_turns.pop(session_id, None)
-            # Kept pending: the next turn retries it and tells the model if it still fails.
+            # Kept pending: the next actual CUA call retries it and tells the model if it still fails.
             _warn("LCU original turn cleanup failed for a Hermes session; it is retried before the next turn: %s",
                   str(exc)[:BRIDGE_STDERR_CHARS])
 
@@ -494,6 +544,7 @@ def register(ctx) -> None:
 
     def make_handler(name):
         def handler(params, session_id="", turn_id="", tool_call_id="", **kwargs):
+            nonlocal in_flight_calls
             del kwargs
             hooked_identity = active_tool_identity.get()
             if hooked_identity:
@@ -506,13 +557,13 @@ def register(ctx) -> None:
                     }]}, ensure_ascii=False)
                 turn_id = turn_id or hooked_turn
                 tool_call_id = tool_call_id or hooked_call
-            with turn_lock:
-                expected_turn = active_turns.get(session_id)
-                same_owner = owner_session == session_id
-            if not session_id or not turn_id or not same_owner or expected_turn != turn_id:
+            if not session_id or not turn_id:
                 return json.dumps({"isError": True, "content": [{
                     "type": "text", "text": "LCU rejected this call because Hermes did not provide the exact active session and turn identity."
                 }]}, ensure_ascii=False)
+            error = acquire_runtime(session_id, turn_id)
+            if error is not None:
+                return json.dumps({"isError": True, "content": [{"type": "text", "text": error}]}, ensure_ascii=False)
             try:
                 result = bridge.request("call", name=name, arguments=params,
                                         sessionId=session_id, turnId=turn_id, toolCallId=tool_call_id,
@@ -520,6 +571,9 @@ def register(ctx) -> None:
                 return _result_for_hermes(result)
             except Exception as exc:
                 return json.dumps({"isError": True, "content": [{"type": "text", "text": str(exc)}]}, ensure_ascii=False)
+            finally:
+                with turn_lock:
+                    in_flight_calls -= 1
         return handler
 
     for tool in public:

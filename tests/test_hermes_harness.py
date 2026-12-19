@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from unittest.mock import patch
@@ -365,15 +366,42 @@ class HermesHarnessTests(unittest.TestCase):
                     audio_dir = audio_path.parent
                     audio_path.unlink(missing_ok=True)
                     audio_dir.rmdir()
-                blocked = context.hooks["pre_llm_call"](
-                    session_id="concurrent-session", turn_id="other-turn")
-                self.assertIn("another Hermes session still owns", blocked)
+                # Non-CUA turns in concurrent sessions are admitted at pre_llm_call without
+                # claiming the runtime, while an actual concurrent CUA call is refused.
+                self.assertIsNone(context.hooks["pre_llm_call"](
+                    session_id="concurrent-session", turn_id="other-turn"))
+                blocked_raw = context.middleware["tool_execution"](
+                    tool_name="js", args={"code": "blocked"}, original_args={"code": "blocked"},
+                    session_id="concurrent-session", turn_id="other-turn", tool_call_id="other-call",
+                    next_call=lambda next_args=None: context.tools["js"]["handler"](
+                        {"code": "blocked"} if next_args is None else next_args,
+                        session_id="concurrent-session", task_id="other-task"),
+                )
+                blocked = json.loads(blocked_raw)
+                self.assertTrue(blocked["isError"])
+                self.assertIn("another Hermes session still owns", blocked["content"][0]["text"])
 
                 context.hooks["on_session_end"](session_id="hermes-session", completed=True, interrupted=False)
-                context.hooks["pre_llm_call"](session_id="cleanup-once", turn_id="cleanup-turn")
+                self.assertIsNone(context.hooks["pre_llm_call"](session_id="cleanup-once", turn_id="cleanup-turn"))
+                cleanup_raw = context.middleware["tool_execution"](
+                    tool_name="js", args={"code": "cleanup-call"}, original_args={"code": "cleanup-call"},
+                    session_id="cleanup-once", turn_id="cleanup-turn", tool_call_id="cleanup-call-id",
+                    next_call=lambda next_args=None: context.tools["js"]["handler"](
+                        {"code": "cleanup-call"} if next_args is None else next_args,
+                        session_id="cleanup-once", task_id="cleanup-task"),
+                )
+                self.assertEqual(json.loads(cleanup_raw)["content"], [{"type": "text", "text": "cleanup-call"}])
                 context.hooks["on_session_end"](session_id="cleanup-once", turn_id="cleanup-turn",
-                                                 completed=True, interrupted=False)
+                                                completed=True, interrupted=False)
                 self.assertIsNone(context.hooks["pre_llm_call"](session_id="next-session", turn_id="next-turn"))
+                next_raw = context.middleware["tool_execution"](
+                    tool_name="js", args={"code": "after-cleanup"}, original_args={"code": "after-cleanup"},
+                    session_id="next-session", turn_id="next-turn", tool_call_id="next-call-id",
+                    next_call=lambda next_args=None: context.tools["js"]["handler"](
+                        {"code": "after-cleanup"} if next_args is None else next_args,
+                        session_id="next-session", task_id="next-task"),
+                )
+                self.assertEqual(json.loads(next_raw)["content"], [{"type": "text", "text": "after-cleanup"}])
                 entries = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
                 call = next(item for item in entries if item.get("name") == "js")
                 metadata = call["meta"]["x-codex-turn-metadata"]
@@ -478,22 +506,31 @@ class HermesHarnessTests(unittest.TestCase):
             finally:
                 context.unload()
 
-    def test_without_section_api_a_refused_first_turn_gets_the_instructions_later(self):
+    def test_without_section_api_concurrent_session_still_gets_first_turn_instructions(self):
         with tempfile.TemporaryDirectory(prefix="lcu-hermes-test-") as temporary:
-            plugin = self.load_plugin(Path(temporary), "lcu_hermes_legacy_refused")
+            plugin = self.load_plugin(Path(temporary), "lcu_hermes_legacy_concurrent")
             context = LegacyContext()
             try:
                 plugin.register(context)
                 self.assertIn("Original CUA initialization guide.",
                               context.hooks["pre_llm_call"](session_id="a", turn_id="a1", is_first_turn=True))
-                refused = context.hooks["pre_llm_call"](session_id="b", turn_id="b1", is_first_turn=True)
-                self.assertIn("another Hermes session still owns", refused)
-                self.assertNotIn("Original CUA initialization guide.", refused)
+                # Session A claims the runtime by invoking js.
+                raw_a = context.tools["js"]["handler"]({"code": "from-a"}, session_id="a", turn_id="a1")
+                self.assertEqual(json.loads(raw_a)["content"], [{"type": "text", "text": "from-a"}])
+                # Session B's first turn still receives the instructions without colliding at pre_llm_call.
+                first_b = context.hooks["pre_llm_call"](session_id="b", turn_id="b1", is_first_turn=True)
+                self.assertIn("Original CUA initialization guide.", first_b)
+                # Calling js from B while A still owns the runtime is refused.
+                refused_b = json.loads(
+                    context.tools["js"]["handler"]({"code": "from-b"}, session_id="b", turn_id="b1"))
+                self.assertTrue(refused_b["isError"])
+                self.assertIn("another Hermes session still owns", refused_b["content"][0]["text"])
+                # Once A finishes, B can acquire the runtime on its next turn without re-injecting instructions.
                 context.hooks["on_session_end"](session_id="a", turn_id="a1")
-                admitted = context.hooks["pre_llm_call"](session_id="b", turn_id="b2", is_first_turn=False)
-                self.assertIn("Original CUA initialization guide.", admitted)
+                self.assertIsNone(context.hooks["pre_llm_call"](session_id="b", turn_id="b2", is_first_turn=False))
+                raw_b = context.tools["js"]["handler"]({"code": "from-b-ok"}, session_id="b", turn_id="b2")
+                self.assertEqual(json.loads(raw_b)["content"], [{"type": "text", "text": "from-b-ok"}])
                 context.hooks["on_session_end"](session_id="b", turn_id="b2")
-                self.assertIsNone(context.hooks["pre_llm_call"](session_id="b", turn_id="b3", is_first_turn=False))
             finally:
                 context.unload()
 
@@ -527,23 +564,35 @@ class HermesHarnessTests(unittest.TestCase):
                     plugin.register(context)
                     self.assertIn("First original guide.", context.sections["0-lcu-cua.instructions"]["content"])
                     self.assertIsNone(context.hooks["pre_llm_call"](session_id="a", turn_id="a1"))
+                    raw_a = json.loads(context.tools["js"]["handler"]({"code": "a-ok"}, session_id="a", turn_id="a1"))
+                    self.assertEqual(raw_a["content"], [{"type": "text", "text": "a-ok"}])
                     context.hooks["on_session_end"](session_id="a", turn_id="a1")
-                    # Unchanged instructions: the next session reconnects and proceeds.
+                    # Unchanged instructions: the next session reconnects on first CUA call and proceeds.
                     self.assertIsNone(context.hooks["pre_llm_call"](session_id="b", turn_id="b1"))
+                    raw_b = json.loads(context.tools["js"]["handler"]({"code": "b-ok"}, session_id="b", turn_id="b1"))
+                    self.assertEqual(raw_b["content"], [{"type": "text", "text": "b-ok"}])
                     context.hooks["on_session_end"](session_id="b", turn_id="b1")
                     instructions.write_text("Changed original guide.", encoding="utf-8")
-                    refused = context.hooks["pre_llm_call"](session_id="c", turn_id="c1")
-                    self.assertIn("tool descriptors or instructions changed during Hermes session handoff", refused)
-                    raw = context.tools["js"]["handler"]({"code": "must-not-run"}, session_id="c", turn_id="c1")
-                    self.assertTrue(json.loads(raw)["isError"])
+                    # pre_llm_call does not trigger handoff; the CUA tool call does and refuses changed instructions.
+                    self.assertIsNone(context.hooks["pre_llm_call"](session_id="c", turn_id="c1"))
+                    refused_c = json.loads(
+                        context.tools["js"]["handler"]({"code": "must-not-run"}, session_id="c", turn_id="c1"))
+                    self.assertTrue(refused_c["isError"])
+                    self.assertIn("tool descriptors or instructions changed during Hermes session handoff",
+                                  refused_c["content"][0]["text"])
                     # The previous owner is refused too while the bridge holds the changed runtime.
-                    refused = context.hooks["pre_llm_call"](session_id="b", turn_id="b2")
-                    self.assertIn("tool descriptors or instructions changed during Hermes session handoff", refused)
-                    raw = context.tools["js"]["handler"]({"code": "must-not-run"}, session_id="b", turn_id="b2")
-                    self.assertTrue(json.loads(raw)["isError"])
-                    # A reconnect that passes the check admits turns again.
+                    self.assertIsNone(context.hooks["pre_llm_call"](session_id="b", turn_id="b2"))
+                    refused_b = json.loads(
+                        context.tools["js"]["handler"]({"code": "must-not-run"}, session_id="b", turn_id="b2"))
+                    self.assertTrue(refused_b["isError"])
+                    self.assertIn("tool descriptors or instructions changed during Hermes session handoff",
+                                  refused_b["content"][0]["text"])
+                    # A reconnect that passes the check admits calls again.
                     instructions.write_text("First original guide.", encoding="utf-8")
                     self.assertIsNone(context.hooks["pre_llm_call"](session_id="b", turn_id="b3"))
+                    recovered = json.loads(
+                        context.tools["js"]["handler"]({"code": "b-recovered"}, session_id="b", turn_id="b3"))
+                    self.assertEqual(recovered["content"], [{"type": "text", "text": "b-recovered"}])
             finally:
                 context.unload()
 
@@ -558,18 +607,27 @@ class HermesHarnessTests(unittest.TestCase):
                 with patch.dict(os.environ, {"LCU_FIXTURE_INSTRUCTIONS_FILE": str(instructions)}):
                     plugin.register(context)
                     self.assertIsNone(context.hooks["pre_llm_call"](session_id="a", turn_id="a1"))
+                    raw_a = json.loads(context.tools["js"]["handler"]({"code": "a-ok"}, session_id="a", turn_id="a1"))
+                    self.assertEqual(raw_a["content"], [{"type": "text", "text": "a-ok"}])
                     context.hooks["on_session_end"](session_id="a", turn_id="a1")
                     # The fixture cannot start without its instructions file, so the reconnect fails.
                     instructions.unlink()
-                    refused = context.hooks["pre_llm_call"](session_id="b", turn_id="b1")
-                    self.assertIn("could not reconnect the original runtime", refused)
+                    self.assertIsNone(context.hooks["pre_llm_call"](session_id="b", turn_id="b1"))
+                    refused_b = json.loads(
+                        context.tools["js"]["handler"]({"code": "must-not-run"}, session_id="b", turn_id="b1"))
+                    self.assertTrue(refused_b["isError"])
+                    self.assertIn("could not reconnect the original runtime", refused_b["content"][0]["text"])
                     # The next session retries the reconnect instead of being admitted to no runtime.
-                    refused = context.hooks["pre_llm_call"](session_id="c", turn_id="c1")
-                    self.assertIn("could not reconnect the original runtime", refused)
-                    raw = context.tools["js"]["handler"]({"code": "must-not-run"}, session_id="c", turn_id="c1")
-                    self.assertTrue(json.loads(raw)["isError"])
+                    self.assertIsNone(context.hooks["pre_llm_call"](session_id="c", turn_id="c1"))
+                    refused_c = json.loads(
+                        context.tools["js"]["handler"]({"code": "must-not-run"}, session_id="c", turn_id="c1"))
+                    self.assertTrue(refused_c["isError"])
+                    self.assertIn("could not reconnect the original runtime", refused_c["content"][0]["text"])
                     instructions.write_text("First original guide.", encoding="utf-8")
                     self.assertIsNone(context.hooks["pre_llm_call"](session_id="c", turn_id="c2"))
+                    recovered = json.loads(
+                        context.tools["js"]["handler"]({"code": "c-ok"}, session_id="c", turn_id="c2"))
+                    self.assertEqual(recovered["content"], [{"type": "text", "text": "c-ok"}])
             finally:
                 context.unload()
 
@@ -605,10 +663,12 @@ class HermesHarnessTests(unittest.TestCase):
                 "context = FakeContext()\n"
                 "plugin.register(context)\n"
                 "context.hooks['pre_llm_call'](session_id='cleanup-once', turn_id='turn-1')\n"
+                "context.tools['js']['handler']({'code': 'init'}, session_id='cleanup-once', turn_id='turn-1')\n"
                 "context.hooks['on_session_end'](session_id='cleanup-once', turn_id='turn-1')\n"
-                "retried = context.hooks['pre_llm_call'](session_id='cleanup-once', turn_id='turn-2')\n"
+                "context.hooks['pre_llm_call'](session_id='cleanup-once', turn_id='turn-2')\n"
+                "retried = json.loads(context.tools['js']['handler']({'code': 'retry'}, session_id='cleanup-once', turn_id='turn-2'))\n"
                 "context.unload()\n"
-                "print(json.dumps({'retried': retried is None}))\n"
+                "print(json.dumps({'retried': not retried.get('isError')}))\n"
             )
             env = {**os.environ, "LCU_DIAGNOSTIC_LOG": "0",
                    "NODE_OPTIONS": f"--import={flood.as_uri()}"}
@@ -837,6 +897,92 @@ class HermesHarnessTests(unittest.TestCase):
             self.assertEqual(plugin._present_elicitation(native_params), {"action": "cancel"})
             interrupted["value"] = False
             self.assertEqual(plugin._present_elicitation(native_params), {"action": "decline"})
+
+    def test_non_cua_sessions_do_not_claim_or_block_during_active_cua_call(self):
+        with tempfile.TemporaryDirectory(prefix="lcu-hermes-test-") as temporary:
+            home = Path(temporary)
+            log = home / "fixture.jsonl"
+            plugin = self.load_plugin(home, "lcu_hermes_lazy_acquire")
+            context = FakeContext()
+            previous_log = os.environ.get("LCU_FIXTURE_LOG")
+            os.environ["LCU_FIXTURE_LOG"] = str(log)
+            try:
+                plugin.register(context)
+                # Multiple non-CUA sessions run turns and end without claiming the runtime or sending turn_ended.
+                self.assertIsNone(context.hooks["pre_llm_call"](session_id="chat-1", turn_id="t1"))
+                self.assertIsNone(context.hooks["pre_llm_call"](session_id="chat-2", turn_id="t1"))
+                context.hooks["on_session_end"](session_id="chat-1", turn_id="t1")
+                context.hooks["on_session_end"](session_id="chat-2", turn_id="t1")
+                self.assertFalse(log.exists())
+
+                # Unprepared tool call fails closed.
+                unprepared = json.loads(
+                    context.tools["js"]["handler"]({"code": "nope"}, session_id="unprepared", turn_id="u1"))
+                self.assertTrue(unprepared["isError"])
+                self.assertIn("did not receive the original runtime instructions", unprepared["content"][0]["text"])
+
+                # Session A starts a CUA call that blocks in an approval prompt.
+                self.assertIsNone(context.hooks["pre_llm_call"](session_id="cua-a", turn_id="a1"))
+                approval_entered = threading.Event()
+                approval_release = threading.Event()
+
+                approval_ctx = self._make_approval_context(
+                    "approval.context", platform="cli", callback="blocking-cb"
+                )
+                approval_prompt = types.ModuleType("approval.prompt")
+
+                def blocking_prompt(*args, **kwargs):
+                    approval_entered.set()
+                    approval_release.wait(timeout=10)
+                    return "once"
+
+                approval_prompt.prompt_dangerous_approval = blocking_prompt
+                result_holder = {}
+
+                def run_a():
+                    with self._isolated_hermes_modules({
+                        "approval.context": approval_ctx,
+                        "approval.prompt": approval_prompt,
+                    }):
+                        result_holder["raw"] = context.tools["js"]["handler"](
+                            {"code": "approval-native"}, session_id="cua-a", turn_id="a1"
+                        )
+
+                worker = threading.Thread(target=run_a)
+                worker.start()
+                self.assertTrue(approval_entered.wait(timeout=10))
+                try:
+                    # While A is blocked in an approval prompt, an unrelated non-CUA session
+                    # can still run pre_llm_call and on_session_end without blocking or colliding.
+                    self.assertIsNone(context.hooks["pre_llm_call"](session_id="chat-b", turn_id="b1"))
+                    # A concurrent CUA call from B fails fast instead of deadlocking behind A's prompt.
+                    concurrent_b = json.loads(
+                        context.tools["js"]["handler"]({"code": "from-b"}, session_id="chat-b", turn_id="b1")
+                    )
+                    self.assertTrue(concurrent_b["isError"])
+                    self.assertIn("another Hermes session still owns", concurrent_b["content"][0]["text"])
+                    context.hooks["on_session_end"](session_id="chat-b", turn_id="b1")
+                finally:
+                    approval_release.set()
+                    worker.join(timeout=10)
+
+                self.assertFalse(worker.is_alive())
+                res_a = json.loads(result_holder["raw"])
+                self.assertEqual(json.loads(res_a["content"][0]["text"]), {"action": "accept", "content": {}})
+
+                # No turn_ended was emitted for non-CUA sessions chat-1, chat-2, or chat-b.
+                context.hooks["on_session_end"](session_id="cua-a", turn_id="a1")
+                entries = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+                turn_ended_sessions = [
+                    item["args"].get("session_id") for item in entries if item.get("name") == "turn_ended"
+                ]
+                self.assertEqual(turn_ended_sessions, ["cua-a"])
+            finally:
+                context.unload()
+                if previous_log is None:
+                    os.environ.pop("LCU_FIXTURE_LOG", None)
+                else:
+                    os.environ["LCU_FIXTURE_LOG"] = previous_log
 
 
 if __name__ == "__main__":
