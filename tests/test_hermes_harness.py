@@ -930,10 +930,11 @@ class HermesHarnessTests(unittest.TestCase):
                     "approval.context", platform="cli", callback="blocking-cb"
                 )
                 approval_prompt = types.ModuleType("approval.prompt")
+                released_by_test = []
 
                 def blocking_prompt(*args, **kwargs):
                     approval_entered.set()
-                    approval_release.wait(timeout=10)
+                    released_by_test.append(approval_release.wait(timeout=10))
                     return "once"
 
                 approval_prompt.prompt_dangerous_approval = blocking_prompt
@@ -962,11 +963,14 @@ class HermesHarnessTests(unittest.TestCase):
                     self.assertTrue(concurrent_b["isError"])
                     self.assertIn("another Hermes session still owns", concurrent_b["content"][0]["text"])
                     context.hooks["on_session_end"](session_id="chat-b", turn_id="b1")
+                    # The checks above returned while A's approval was still pending.
+                    self.assertTrue(worker.is_alive())
                 finally:
                     approval_release.set()
                     worker.join(timeout=10)
 
                 self.assertFalse(worker.is_alive())
+                self.assertEqual(released_by_test, [True])
                 res_a = json.loads(result_holder["raw"])
                 self.assertEqual(json.loads(res_a["content"][0]["text"]), {"action": "accept", "content": {}})
 
@@ -983,6 +987,80 @@ class HermesHarnessTests(unittest.TestCase):
                     os.environ.pop("LCU_FIXTURE_LOG", None)
                 else:
                     os.environ["LCU_FIXTURE_LOG"] = previous_log
+
+    def _hold_reconnect(self, plugin):
+        """Patch the bridge so its next connect waits until the returned gate is set."""
+        gate, entered = threading.Event(), threading.Event()
+        original = plugin.Bridge.request
+
+        def request(bridge, kind, **values):
+            if kind == "connect":
+                entered.set()
+                gate.wait(timeout=10)
+            return original(bridge, kind, **values)
+        return patch.object(plugin.Bridge, "request", request), gate, entered
+
+    def _start_js(self, context, code, session_id, turn_id, results):
+        def run():
+            results[code] = json.loads(context.tools["js"]["handler"](
+                {"code": code}, session_id=session_id, turn_id=turn_id))
+        worker = threading.Thread(target=run)
+        worker.start()
+        return worker
+
+    def test_parallel_calls_of_the_acquiring_turn_wait_for_its_handoff(self):
+        with tempfile.TemporaryDirectory(prefix="lcu-hermes-test-") as temporary:
+            plugin = self.load_plugin(Path(temporary), "lcu_hermes_parallel_handoff")
+            context = FakeContext()
+            try:
+                plugin.register(context)
+                context.hooks["pre_llm_call"](session_id="a", turn_id="a1")
+                context.tools["js"]["handler"]({"code": "a"}, session_id="a", turn_id="a1")
+                context.hooks["on_session_end"](session_id="a", turn_id="a1")
+                context.hooks["pre_llm_call"](session_id="b", turn_id="b1")
+                context.hooks["pre_llm_call"](session_id="c", turn_id="c1")
+                held, gate, entered = self._hold_reconnect(plugin)
+                results = {}
+                with held:
+                    first = self._start_js(context, "b-first", "b", "b1", results)
+                    self.assertTrue(entered.wait(timeout=10))
+                    second = self._start_js(context, "b-second", "b", "b1", results)
+                    # Another session is refused at once instead of waiting for the handoff.
+                    competing = json.loads(context.tools["js"]["handler"](
+                        {"code": "c"}, session_id="c", turn_id="c1"))
+                    self.assertIn("another Hermes session still owns", competing["content"][0]["text"])
+                    gate.set()
+                    first.join(timeout=10)
+                    second.join(timeout=10)
+                self.assertEqual(results["b-first"]["content"], [{"type": "text", "text": "b-first"}])
+                self.assertEqual(results["b-second"]["content"], [{"type": "text", "text": "b-second"}])
+            finally:
+                context.unload()
+
+    def test_turn_ended_during_handoff_does_not_keep_the_runtime(self):
+        with tempfile.TemporaryDirectory(prefix="lcu-hermes-test-") as temporary:
+            plugin = self.load_plugin(Path(temporary), "lcu_hermes_end_during_handoff")
+            context = FakeContext()
+            try:
+                plugin.register(context)
+                context.hooks["pre_llm_call"](session_id="a", turn_id="a1")
+                context.tools["js"]["handler"]({"code": "a"}, session_id="a", turn_id="a1")
+                context.hooks["on_session_end"](session_id="a", turn_id="a1")
+                context.hooks["pre_llm_call"](session_id="b", turn_id="b1")
+                held, gate, entered = self._hold_reconnect(plugin)
+                results = {}
+                with held:
+                    call = self._start_js(context, "b-late", "b", "b1", results)
+                    self.assertTrue(entered.wait(timeout=10))
+                    context.hooks["on_session_end"](session_id="b", turn_id="b1", interrupted=True)
+                    gate.set()
+                    call.join(timeout=10)
+                self.assertIn("already ended", results["b-late"]["content"][0]["text"])
+                context.hooks["pre_llm_call"](session_id="c", turn_id="c1")
+                later = json.loads(context.tools["js"]["handler"]({"code": "c"}, session_id="c", turn_id="c1"))
+                self.assertEqual(later["content"], [{"type": "text", "text": "c"}])
+            finally:
+                context.unload()
 
 
 if __name__ == "__main__":

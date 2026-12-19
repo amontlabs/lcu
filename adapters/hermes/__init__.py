@@ -364,13 +364,14 @@ def register(ctx) -> None:
     pending_cleanups: dict[tuple[str, str], str] = {}
     prepared_turns: OrderedDict[str, str] = OrderedDict()
     max_prepared_sessions = 1024
-    prepared_lock = threading.Lock()
     turn_lock = threading.Lock()
+    acquisition_done = threading.Condition(turn_lock)
     owner_session: str | None = None
     # Set when a handoff reconnect failed or found changed descriptors or instructions: the bridge then
     # holds no runtime or a changed one, so every session, the previous owner included, must reconnect first.
     handoff_refused = False
-    handoff_in_progress = False
+    # The (session, turn) running acquire_runtime's lifecycle work; its parallel calls wait for it.
+    acquiring: tuple[str, str] | None = None
     in_flight_calls = 0
     active_tool_identity = contextvars.ContextVar("lcu_hermes_active_tool_identity", default=None)
 
@@ -380,7 +381,7 @@ def register(ctx) -> None:
             return "LCU is unavailable for this Hermes turn because the host did not provide exact session and turn IDs."
         # Record this turn as prepared without claiming the shared runtime. Non-CUA
         # sessions and turns stay out of each other's way until a tool is called.
-        with prepared_lock:
+        with turn_lock:
             prepared_turns[session_id] = turn_id
             prepared_turns.move_to_end(session_id)
             while len(prepared_turns) > max_prepared_sessions:
@@ -395,18 +396,15 @@ def register(ctx) -> None:
         Returns an error message if the runtime cannot be acquired; otherwise the caller
         must decrement in_flight_calls under turn_lock in a finally block.
         """
-        nonlocal connected, owner_session, handoff_refused, handoff_in_progress, in_flight_calls
-        with prepared_lock:
-            is_prepared = prepared_turns.get(session_id) == turn_id
-        if not is_prepared:
-            return ("LCU rejected this call because this Hermes session and turn did not receive "
-                    "the original runtime instructions and descriptors.")
-
+        nonlocal connected, owner_session, handoff_refused, acquiring, in_flight_calls
         with turn_lock:
-            if (owner_session is not None and owner_session != session_id and
-                    (active_turns or in_flight_calls > 0)):
-                return "LCU is unavailable because another Hermes session still owns the original Computer Use runtime."
-            if handoff_in_progress:
+            while acquiring == (session_id, turn_id):
+                acquisition_done.wait()
+            if prepared_turns.get(session_id) != turn_id:
+                return ("LCU rejected this call because this Hermes session and turn did not receive "
+                        "the original runtime instructions and descriptors.")
+            if acquiring is not None or (owner_session is not None and owner_session != session_id and
+                                         (active_turns or in_flight_calls > 0)):
                 return "LCU is unavailable because another Hermes session still owns the original Computer Use runtime."
             # Fast path: same owner, same active turn, clean state.
             if (owner_session == session_id and active_turns.get(session_id) == turn_id and
@@ -414,7 +412,7 @@ def register(ctx) -> None:
                 in_flight_calls += 1
                 return None
             # Slow path: serialize lifecycle/handoff transitions without holding turn_lock across I/O.
-            handoff_in_progress = True
+            acquiring = (session_id, turn_id)
             previous_turn = active_turns.get(session_id)
             if previous_turn == turn_id:
                 previous_turn = None
@@ -476,21 +474,24 @@ def register(ctx) -> None:
                     connected = reconnected
                     handoff_refused = False
                 owner_session = session_id
+                # on_session_end may have ended this turn during the cleanup or reconnect above.
+                if prepared_turns.get(session_id) != turn_id:
+                    return "LCU rejected this call because its Hermes turn has already ended."
                 active_turns[session_id] = turn_id
                 in_flight_calls += 1
             return None
         finally:
             with turn_lock:
-                handoff_in_progress = False
+                acquiring = None
+                acquisition_done.notify_all()
 
     def on_session_end(session_id="", turn_id="", interrupted=False, failed=False, **kwargs):
         del kwargs
         if not isinstance(session_id, str) or not session_id:
             return
-        with prepared_lock:
+        with turn_lock:
             if not turn_id or prepared_turns.get(session_id) == turn_id:
                 prepared_turns.pop(session_id, None)
-        with turn_lock:
             active = active_turns.get(session_id)
             if isinstance(turn_id, str) and turn_id:
                 if active and turn_id != active and (session_id, turn_id) not in pending_cleanups:
@@ -519,7 +520,7 @@ def register(ctx) -> None:
                 if active_turns.get(session_id) == exact_turn:
                     active_turns.pop(session_id, None)
             # Kept pending: the next actual CUA call retries it and tells the model if it still fails.
-            _warn("LCU original turn cleanup failed for a Hermes session; it is retried before the next turn: %s",
+            _warn("LCU original turn cleanup failed for a Hermes session; it is retried before the next LCU call: %s",
                   str(exc)[:BRIDGE_STDERR_CHARS])
 
     def carry_tool_identity(tool_name="", args=None, next_call=None, session_id="", turn_id="",
