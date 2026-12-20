@@ -69,7 +69,7 @@ test('MCode next prompt interrupts a missed stop and unavailable approval never 
   const result = await js('approval-native');
   const text = result.content.map(item => item.text).join(' ');
   assert.match(text, /"action":"cancel"/);
-  assert.match(text, process.platform === 'darwin' ? /apps allow/ : /cannot show LCU's approval prompt/);
+  assert.match(text, process.platform === 'darwin' ? /apps allow/ : /could not show the approval prompt/);
   await hook('UserPromptSubmit');
   assert.equal(calls().at(-1).args.hook_event_name, 'Interrupt');
 });
