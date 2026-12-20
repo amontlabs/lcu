@@ -590,10 +590,12 @@ export async function configure(names, home, command, toolsRoot, releaseRoot,
     if (name === 'mcode') {
       try {
         const { mcpPath, hooksPath } = configureMcode(home, command, node, releaseRoot, { scope });
-        say(`MiniMax Code: MCP server registered in ${mcpPath}; turn hooks in ${hooksPath}.`);
+        say(`${client.label}: MCP server registered in ${mcpPath}; turn hooks in ${hooksPath}.`);
       } catch (error) {
         fail(name, 'MCP', error);
+        continue;
       }
+      applyApproval(name);
       continue;
     }
     if (name === 'devin') {
@@ -949,9 +951,8 @@ export function validate(args) {
 const agentScopes = (name) => (USER_ONLY_AGENTS.includes(name) ? 'user' : 'user, project');
 
 function validateAgentScope(names, scope) {
-  if (scope === 'project' && names.includes('mcode')) throw new Error('MiniMax Code requires --scope user.');
   if (scope === 'project' && names.some((name) => USER_ONLY_AGENTS.includes(name))) {
-    throw new Error('Oh My Pi, Hermes, DeepSeek Harness and Grok native plugins are profile-scoped, and Junie reads hooks only from ~/.junie/config.json. Use --scope user with the intended profile; project scope is not supported.');
+    throw new Error('Oh My Pi, Hermes, DeepSeek Harness and Grok native plugins are profile-scoped, and Junie and MiniMax Code read user hooks only from their default user config. Use --scope user with the intended profile; project scope is not supported.');
   }
 }
 
@@ -1191,6 +1192,12 @@ export const ANTIGRAVITY_APPROVAL_WARNING = 'Warning: Antigravity CLI cancels LC
   'app until you revoke it with `lcu apps revoke <App>`. List allowed apps with `lcu apps`.';
 export const ANTIGRAVITY_CONTINUE_QUESTION = 'Continue? [y/N] ';
 
+/** Printed by setup for MiniMax Code, never to a model: MCode CLI did not show LCU's per-app approval prompt. */
+export const MCODE_APPROVAL_WARNING = 'Warning: MiniMax Code CLI did not show LCU\'s per-app approval prompt. When MiniMax Code does not ' +
+  'show an approval prompt, the model is told to run `lcu apps allow <App>` itself on macOS; each approval (Touch ID or password) ' +
+  'allows that app until you revoke it with `lcu apps revoke <App>`. List allowed apps with `lcu apps`.';
+export const MCODE_CONTINUE_QUESTION = 'Continue? [y/N] ';
+
 /**
  * Printed by setup for Devin, never to a model: in direct `devin acp`, Devin CLI 3000.16.16 declined LCU's per-app
  * approval prompt without showing it; the interactive TUI has not been tested.
@@ -1318,7 +1325,16 @@ async function registerLocked(args, account, home, names, missing, register, pat
     }
   }
   if (names.includes('mcode') && !args.export) {
-    warn('MiniMax Code: default user profile only. Tool permissions are unchanged. The macOS fallback dialog offers temporary access only.');
+    warn(MCODE_APPROVAL_WARNING);
+    if (!args.yes && seams.interactive() &&
+      !['y', 'yes'].includes((await seams.ask(MCODE_CONTINUE_QUESTION)).trim().toLowerCase())) {
+      names = names.filter((name) => name !== 'mcode');
+      say('MiniMax Code skipped; it will not be registered.');
+      if (!names.length) {
+        say('Cancelled; no agent configuration changed.');
+        return 'cancelled';
+      }
+    }
   }
   if (names.includes('devin') && !args.export) {
     warn(DEVIN_APPROVAL_WARNING);

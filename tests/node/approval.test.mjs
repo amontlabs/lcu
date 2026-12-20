@@ -341,6 +341,7 @@ test('Pi, Hermes and DeepSeek Harness have nothing to configure; an unknown mode
   assert.match(approval.apply('ask', 'hermes', '/h', { scope: 'user', project: null, env: {} }), /pre_tool_call/);
   for (const mode of ['auto', 'ask']) {
     assert.match(approval.apply(mode, 'dsh', '/h', { scope: 'user', project: null, env: {} }), /tools\/pre-execute .*nothing to configure/);
+    assert.match(approval.apply(mode, 'mcode', '/h', { scope: 'user', project: null, env: {} }), /MiniMax Code .*nothing to configure/);
   }
   assert.throws(() => approval.apply('yolo', 'pi', '/h', { scope: 'user', project: null, env: {} }), /Unknown approval mode/);
   const home = temporary(t);

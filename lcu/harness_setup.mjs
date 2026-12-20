@@ -517,7 +517,7 @@ export function configureMcode(home, command, node, release, { scope = 'user' } 
     kept.push(event === 'PreToolUse' ? { matcher: 'mcp__lcu__js|mcp__lcu__js_reset', hooks: [handler] } : { hooks: [handler] });
     hooks[event] = kept;
   }
-  const count = Object.values(hooks).flat().reduce((n, group) => n + group.hooks.length, 0);
+  const count = Object.values(hooks).flat().reduce((n, group) => n + (Array.isArray(group?.hooks) ? group.hooks.length : 0), 0);
   if (count > 64 || Buffer.byteLength(json(config)) > 256 * 1024) throw new Error(`MiniMax Code hook limit exceeded: ${hooksPath}`);
   applyChanges([change(mcpPath, before, json(mcp)), change(hooksPath, hooksBefore, json(config))]);
   return { mcpPath, hooksPath };

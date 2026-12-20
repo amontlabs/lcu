@@ -956,6 +956,39 @@ test('Devin setup warns that CLI approvals fall back to lasting app grants and a
   assert.deepEqual(f.registered.map((entry) => entry.names), [['devin']]);
 });
 
+test('MiniMax Code setup warns that CLI approvals fall back to lasting app grants and asks to continue unless --yes', async (t) => {
+  const answers = { crossTurn: 'n', apply: 'y', mcode: 'n' };
+  const mcodeFixture = () => {
+    const f = interactiveFixture(t, answers);
+    override(t, setup.seams, 'ask', (q) => {
+      f.prompts.push(q);
+      return q === setup.MCODE_CONTINUE_QUESTION ? answers.mcode : q === CROSS_TURN_QUESTION ? answers.crossTurn : answers.apply;
+    });
+    return f;
+  };
+  let f = mcodeFixture();
+  let run = await f.raw('--agent', 'mcode', '--agent', 'codex', '--no-chrome', '--cross-turn', 'off');
+  assert.equal(run.code, 0, run.err);
+  assert.ok(run.err.includes(setup.MCODE_APPROVAL_WARNING));
+  assert.deepEqual(f.prompts, [setup.MCODE_CONTINUE_QUESTION, 'Apply this setup? [y/N] ']);
+  assert.match(run.out, /MiniMax Code skipped/);
+  assert.deepEqual(f.registered.map((entry) => entry.names), [['codex']]);
+
+  f = mcodeFixture();
+  run = await f.raw('--agent', 'mcode', '--no-chrome', '--cross-turn', 'off');
+  assert.deepEqual(f.prompts, [setup.MCODE_CONTINUE_QUESTION]);
+  assert.match(run.out, /Cancelled; no agent configuration changed/);
+  assert.deepEqual(f.registered, []);
+
+  answers.mcode = 'y';
+  f = mcodeFixture();
+  run = await f.raw('--agent', 'mcode', '--no-chrome', '--cross-turn', 'off', '--yes');
+  assert.equal(run.code, 0, run.err);
+  assert.ok(run.err.includes(setup.MCODE_APPROVAL_WARNING));
+  assert.deepEqual(f.prompts, []);
+  assert.deepEqual(f.registered.map((entry) => entry.names), [['mcode']]);
+});
+
 test('the cross-turn question names per-app approvals only where they exist', () => {
   assert.match(question('darwin'), /Per-app approvals still apply\. \[y\/N\] $/);
   assert.match(question('win32'), /Per-app approvals still apply/);

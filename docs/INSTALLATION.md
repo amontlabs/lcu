@@ -158,7 +158,7 @@ Setup adds the `lcu` MCP server to `~/.gemini/config/mcp_config.json` (project s
 
 See [Antigravity](ADAPTERS.md#antigravity) for behavior and evidence.
 
-For MiniMax Code CLI (experimental, macOS and Linux), install and authenticate the CLI separately. Use the default profile and restart the CLI after setup.
+For MiniMax Code CLI (experimental, macOS and Linux; the Linux CLI and native macOS desktop actions have not been run live), install and authenticate the CLI separately. Use the default profile and restart the CLI after setup.
 
 ~~~sh
 ~/.local/share/lcu/current/bin/lcu setup --agent mcode
@@ -168,7 +168,7 @@ On Linux with an explicit graphical session environment instead of XFCE discover
 
 Setup writes the `lcu` server in `~/.minimax/mcp.json` and four command hooks in `~/.minimax/hooks.json`. These run as your user and apply to the default profile, including conversations outside this project. Review existing user hooks before enabling them. Setup leaves disabled configurations and conflicting `lcu` entries alone. If you previously configured a different relay, back up both files and move that server entry aside before switching. To undo, remove only the new `lcu` server and the four handlers named `LCU MiniMax Code`, then restore any previous entry.
 
-On macOS, when the CLI cannot show a native-app approval form, a local dialog lets you decline, allow once or allow for this conversation when offered. Return declines. Escape, Command-W or 110 seconds without a choice cancel the request. The dialog cannot grant permanent access. Existing app grants still apply. See [MiniMax Code](ADAPTERS.md#minimax-code) for limitations and test coverage.
+MCode CLI did not show LCU's app approval form. When the host cannot show the prompt, the tool result tells the model to run `lcu apps allow <App>` on macOS, where each Touch ID or password approval lasts for every agent until `lcu apps revoke <App>`. Setup warns about this and asks interactive users to confirm unless `--yes` is passed. See [MiniMax Code](ADAPTERS.md#minimax-code) for limitations and test coverage.
 
 For Devin (experimental, macOS and Linux; Linux has not been run live), install and authenticate Devin CLI yourself, then run:
 

@@ -588,7 +588,7 @@ test('MiniMax Code setup accepts the CLI flag and refuses project scope before w
   override(t, setup.seams, 'account', () => ({ name: 'fixture', uid: process.getuid(), gid: process.getgid(), home: f.home }));
   const check = (...args) => setup.validate(setup.parse(['--user', 'fixture', '--agent', 'mcode', ...args]));
   assert.doesNotThrow(() => check());
-  assert.throws(() => check('--scope', 'project', '--project', f.project), /MiniMax Code requires --scope user/);
+  assert.throws(() => check('--scope', 'project', '--project', f.project), /MiniMax Code.*project scope is not supported/);
   assert.equal((await f.configure('mcode', { scope: 'project' })).length, 1);
   assert.equal(existsSync(join(f.home, '.minimax')), false);
 });

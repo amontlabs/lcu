@@ -188,14 +188,14 @@ Unit tests (`adapters/test/antigravity.test.mjs`, `adapters/test/client.test.mjs
 
 ## MiniMax Code
 
-Experimental CLI support in the default user profile on macOS and Linux. Run `lcu setup --agent mcode` and restart MCode. The generic `lcu mcp` server cannot tell when an MCode prompt finishes on a connection that stays open. This adapter uses MCode's command hooks to delimit turns.
+Experimental CLI support in the default user profile on macOS and Linux (setup refuses Windows; the Linux MCode CLI and native macOS desktop actions remain unverified). Run `lcu setup --agent mcode` and restart MCode. The generic `lcu mcp` server cannot tell when an MCode prompt finishes on a connection that stays open. This adapter uses MCode's command hooks to delimit turns.
 
 - MCode 0.8.9 supplies a session ID to hooks. The LCU server and hooks share the CLI process as their parent. The registered command uses shell `exec` to preserve that parent. Only the event, session ID and tool name are forwarded over the private socket.
 - `PreToolUse` matches `mcp__lcu__js` and `mcp__lcu__js_reset`. Missing or ambiguous bindings block the operation. Use separate CLI processes for parallel sessions. A second session trying to take over an active binding in one process gets a hook error.
 - `Stop` finishes the current turn. `SessionEnd`, a subsequent `UserPromptSubmit` after a missed stop, active call cancellation and disconnect trigger interruption cleanup. If the client stops between calls without sending any event, cleanup can wait until the next prompt or disconnect.
-- The shared relay forwards the original instructions on the first result and offers app approval through MCP forms when available. If MCode cannot display the form, macOS uses the bundled `lcu-mcode-approval` AppKit helper. Only original native-app requests can open it. It preserves the upstream warning and offers session access only when the runtime permits it. Allow once returns an acceptance with no persistence metadata. Closing the dialog, a failed launch, an interrupted turn or an invalid answer cancels the request. Browser approvals and other platforms keep the shared MCP flow. The adapter leaves MCode tool permissions alone even with `--approval auto`.
+- The shared relay forwards the original instructions on the first result and offers app approval through MCP forms when available. When MCode cannot show the prompt, the relay cancels the request and, on macOS, tells the model to run `lcu apps allow <App>` itself (Touch ID or password, lasting until `lcu apps revoke <App>`); `lcu setup --agent mcode` warns about this and asks `Continue? [y/N]` unless `--yes`. The adapter leaves MCode tool permissions alone even with `--approval auto`.
 
-See [verification and limits](verification/mcode-cli.md). Named profiles, Windows, Desktop and ACP are outside the tested CLI path.
+See [verification and limits](verification/mcode-cli-2026-12-19.md). Named profiles, Windows, Desktop and ACP are outside the tested CLI path.
 
 ## Devin
 

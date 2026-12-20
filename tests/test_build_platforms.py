@@ -49,11 +49,11 @@ class BuildPlatformTests(unittest.TestCase):
                 (release / 'adapters/pi/index.ts').write_text('fixture')
             with mock.patch.object(build_bundle, 'architecture', return_value='arm64'), \
                     mock.patch.object(build_bundle, 'resolve_mac_app', return_value=node.parent.parent) as resolve, \
-                    mock.patch.object(build_bundle, 'build_mac_helper',
-                                      side_effect=lambda dest: Path(dest).write_text('fixture')) as build_helper, \
+                    mock.patch.object(build_bundle, 'build_owner_auth',
+                                      side_effect=lambda dest: Path(dest).write_text('fixture')) as owner_auth, \
                     mock.patch.object(build_bundle, 'provision_agents', side_effect=fake_provision):
                 archive = build_bundle.build(root / 'dist', target='darwin', app=app)
-            self.assertEqual(build_helper.call_count, 2)
+            owner_auth.assert_called_once()
             resolve.assert_called_once_with(app, 'arm64')
             self.assertEqual(archive.name, f'lcu-{VERSION}-darwin-arm64.tar.gz')
             with tarfile.open(archive) as bundle:
@@ -75,7 +75,6 @@ class BuildPlatformTests(unittest.TestCase):
                 self.assertIn(prefix + 'lcu/sandbox_shim.mjs', names)
                 self.assertIn(prefix + 'lcu/update.mjs', names)
                 self.assertIn(prefix + 'bin/lcu-owner-auth', names)
-                self.assertIn(prefix + 'bin/lcu-mcode-approval', names)
                 self.assertIn(prefix + 'lcu/app_layout.mjs', names)
                 self.assertIn(prefix + 'lcu/asar.mjs', names)
                 # runtime.mjs imports windows.mjs on every platform; the Windows host modules stay out.
@@ -120,7 +119,6 @@ class BuildPlatformTests(unittest.TestCase):
                 for name in ('scripts/bundle.py', 'scripts/installed_app.py', 'scripts/install_macos.py'):
                     self.assertNotIn(f'lcu-{VERSION}-linux-x64/{name}', names)
                 self.assertNotIn(f'lcu-{VERSION}-linux-x64/bin/lcu-owner-auth', names)
-                self.assertNotIn(f'lcu-{VERSION}-linux-x64/bin/lcu-mcode-approval', names)
                 self.assertIn(f'lcu-{VERSION}-linux-x64/lcu/linux_sky_service.mjs', names)
                 self.assertIn(f'lcu-{VERSION}-linux-x64/lcu/x11.mjs', names)
                 self.assertIn(f'lcu-{VERSION}-linux-x64/lcu/sandbox_shim.mjs', names)
