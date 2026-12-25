@@ -14,7 +14,9 @@ import { basename, isAbsolute, join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import {
+  CallToolRequestSchema, ListResourcesRequestSchema, ListToolsRequestSchema, ReadResourceRequestSchema,
+} from '@modelcontextprotocol/sdk/types.js';
 import { persistAudioContent } from './audio-files.mjs';
 import {
   APPROVAL_TIMEOUT_MS, createCuaClient, MODEL_TOOLS, nativeAppApprovalOptions, nativeAppApprovalResponse,
@@ -113,6 +115,8 @@ export async function elicitThroughClient(relay, params, { signal } = {}) {
  * - `turnIdOf()`: an active ID supplied by a host with numbered prompt hooks (optional);
  * - `describeTool(tool)`: the descriptor listed for an original public tool (optional);
  * - `formatResult(sessionId, tool, result)`: reorder or wrap a tool result before returning to the host (optional);
+ * - `extraTools()` / `callExtraTool(tool, args, request, extra)`: additional host/UI tools outside `MODEL_TOOLS` (optional);
+ * - `resources`: `{ list(request, extra), read(uri, request, extra) }` to expose MCP resources (optional);
  * - `onCallStart(sessionId, turn)` / `onCallEnd(sessionId, { turn, aborted, error })`: notified around each accepted tool call once its turn is open (optional; may return a promise);
  * - `onClose()`: notified when the relay begins shutting down (optional).
  * Resolves to `{server, socketPath, sessions, close, done}`; `done` settles once the relay has closed.
@@ -129,8 +133,8 @@ export async function runHookRelay({
   const sessions = new Map();
   // The launcher named in approval hints, so they work when `lcu` is not on PATH.
   const lcu = launcherOf(command);
-  // Calls in flight -> the apps whose approval the harness could not show during them.
-  const inFlight = new Set();
+  // Calls in flight -> the sessionId owning each call (values are Sets of unshown approval tokens).
+  const inFlight = new Map();
   let server;
   let harness;
 
@@ -200,7 +204,7 @@ export async function runHookRelay({
    * own "not approved" error.
    */
   function noteApproval(app) {
-    if (inFlight.size === 1) for (const call of inFlight) call.add(app);
+    if (inFlight.size === 1) for (const call of inFlight.keys()) call.add(app);
   }
 
   let readyState = false;
@@ -226,6 +230,7 @@ export async function runHookRelay({
 
   const relay = {
     client, sessions, fallback: `${name}-${randomUUID()}`, stateOf, finish, scheduleFinish, noteApproval,
+    activeSessionId: () => (inFlight.size === 1 ? [...inFlight.values()][0] : undefined),
     isReady: () => readyState,
     waitReady,
     get server() { return server; },
@@ -301,20 +306,34 @@ export async function runHookRelay({
     await client.connect();
     markReady(true);
     if (!listenEarly) await startControl();
+    const hasResources = Boolean(harness.resources);
     server = new Server({ name: `lcu-${name}-relay`, version: '0.1.0' }, {
-      capabilities: { tools: {} },
+      capabilities: hasResources ? { tools: {}, resources: {} } : { tools: {} },
       instructions: client.instructions,
     });
     server.onerror = error => console.error(`${host} MCP relay server error:`, asError(error));
-    server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: client.publicTools().map(describeTool) }));
+    server.setRequestHandler(ListToolsRequestSchema, async () => {
+      const extra = typeof harness.extraTools === 'function' ? await harness.extraTools() : [];
+      return { tools: [...client.publicTools().map(describeTool), ...extra] };
+    });
+    if (hasResources) {
+      server.setRequestHandler(ListResourcesRequestSchema, async (request, extra) => harness.resources.list(request, extra));
+      server.setRequestHandler(ReadResourceRequestSchema, async (request, extra) => harness.resources.read(request.params.uri, request, extra));
+    }
     server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
       const { name: tool, arguments: args = {} } = request.params;
-      if (!MODEL_TOOLS.has(tool)) return { isError: true, content: [{ type: 'text', text: `Unknown LCU tool: ${tool}` }] };
+      if (!MODEL_TOOLS.has(tool)) {
+        if (typeof harness.callExtraTool === 'function') {
+          const handled = await harness.callExtraTool(tool, args, request, extra);
+          if (handled !== undefined) return handled;
+        }
+        return { isError: true, content: [{ type: 'text', text: `Unknown LCU tool: ${tool}` }] };
+      }
       const sessionId = harness.sessionOf(request.params) ?? relay.fallback;
       const turn = await turnOf(sessionId, harness.turnIdOf?.());
       const approvals = new Set();
       turn.calls++;
-      inFlight.add(approvals);
+      inFlight.set(approvals, sessionId);
       harness.onCallStart?.(sessionId, turn);
       let callError;
       let aborted = false;

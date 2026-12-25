@@ -8,11 +8,14 @@
 // command hooks (`antigravity.mjs --hook`, installed by `lcu setup --agent antigravity`) reach this relay over a
 // private Unix socket named for the Antigravity process that runs both: they deliver the original instructions
 // once per conversation through `injectSteps` and end turns on `Stop` (while preserving concurrent conversations
-// and subagents using Antigravity's per-call `_meta["antigravity.google/conversation_id"]`). Native-app approvals
-// are forwarded as a form when the client advertises form elicitation; when the client cancels or cannot show the
-// prompt, the call result tells the model to run `lcu apps allow <App>` itself (Touch ID or password, lasting
-// until revoked) and to offer `lcu apps revoke <App>` when its task is done.
+// and subagents using Antigravity's per-call `_meta["antigravity.google/conversation_id"]`). Native-app and
+// browser-origin approvals are forwarded when the client supports elicitation; when a client that advertises the
+// MCP Apps extension (`io.modelcontextprotocol/ui`) cancels or cannot show the prompt, the relay exposes an inline
+// approval card (`request_approval`) and an auxiliary-pane management panel (`approved_apps`). On clients without
+// MCP Apps (such as the CLI), native-app fallbacks keep the `lcu apps allow <App>` hint and browser-origin fallbacks
+// guide adding the exact origin to `LCU_APPROVED_ORIGINS`.
 import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import {
   APPROVAL_TIMEOUT_MS,
   isMainModule,
@@ -22,8 +25,14 @@ import {
   nativeAppApprovalResponse,
 } from './client.mjs';
 import {
+  createAntigravityApprovals,
+  ORIGIN_TOKEN_PREFIX,
+  parseBrowserOriginApproval,
+  supportsMcpApps,
+} from './antigravity-ui.mjs';
+import {
   approvalHint as hookRelayApprovalHint, askRelays, asError, controlDirectory as hookRelayDirectory,
-  INSTRUCTIONS_HEADER, launcherOf, runHookRelay, SHUTDOWN_DRAIN_TIMEOUT_MS,
+  INSTRUCTIONS_HEADER, launcherOf, runHookRelay, SHUTDOWN_DRAIN_TIMEOUT_MS, UNSHOWN_ANSWER_MS,
 } from './hook-relay.mjs';
 
 export { INSTRUCTIONS_HEADER, launcherOf, SHUTDOWN_DRAIN_TIMEOUT_MS };
@@ -65,45 +74,106 @@ export function stopEventOf(terminationReason) {
  * Run the relay on stdio. `hostPid` is the Antigravity process that started it, which also runs the hooks.
  * `createClient` (tests) replaces createCuaClient.
  */
-export function runAntigravityRelay({ env = process.env, directory = controlDirectory({ env }), ...options } = {}) {
+export function runAntigravityRelay({
+  env = process.env,
+  directory = controlDirectory({ env }),
+  approvalsOptions = {},
+  ...options
+} = {}) {
+  const lcu = launcherOf(options.command);
+  const approvals = createAntigravityApprovals({
+    lcu,
+    env,
+    stateFile: directory ? join(directory, 'approvals.json') : undefined,
+    ...approvalsOptions,
+  });
   return runHookRelay({
     ...options, env, directory, name: 'antigravity', host: 'Antigravity', approvalReason: APPROVAL_REASON,
     stripBrowserComplete: true,
+    hint: (token, launcher) => approvals.formatHint(token, launcher, approvalHint),
     harness: (relay) => {
       const { client, sessions, fallback, stateOf, finish, noteApproval } = relay;
       // Most recently observed conversation id from hooks (used only when `_meta` omits `conversation_id`).
       let current;
 
-      async function onElicitation(params, { signal }) {
-        const approval = nativeAppApprovalOptions(params);
-        const server = relay.server;
+      const sessionOf = ({ _meta } = {}) => (typeof _meta?.[CONVERSATION_ID_META] === 'string' && _meta[CONVERSATION_ID_META]
+        ? _meta[CONVERSATION_ID_META] : current);
+
+      async function tryClientElicitation(server, requestParams, signal, requireForm) {
         const clientCaps = server?.getClientCapabilities?.();
-        if (approval) {
-          if (clientCaps?.elicitation?.form) {
-            try {
-              const answer = await server.elicitInput(nativeApprovalForm(params, approval), {
-                signal, timeout: APPROVAL_TIMEOUT_MS,
-              });
-              if (answer?.action === 'accept' && typeof answer.content?.choice === 'string') {
-                return nativeAppApprovalResponse(params, answer.content.choice);
-              }
-              if (answer?.action === 'decline') return { action: 'decline' };
-            } catch {
-              // Fall through to cancel + approvalHint when the surface cannot answer elicitation.
-            }
+        const supported = requireForm ? Boolean(clientCaps?.elicitation?.form) : Boolean(clientCaps?.elicitation);
+        if (!supported || typeof server?.elicitInput !== 'function') {
+          return { handled: false };
+        }
+        const started = Date.now();
+        try {
+          const answer = await server.elicitInput(requestParams, { signal, timeout: APPROVAL_TIMEOUT_MS });
+          if (signal?.aborted) return { handled: true, answer: { action: 'cancel' } };
+          if (answer?.action !== 'accept' && Date.now() - started < UNSHOWN_ANSWER_MS) {
+            return { handled: false };
           }
-          noteApproval(approval.resource);
-          // Cancel, not decline: nothing is decided, so a retry after `lcu apps allow` is not refused.
+          return { handled: true, answer };
+        } catch {
+          return signal?.aborted ? { handled: true, answer: { action: 'cancel' } } : { handled: false };
+        }
+      }
+
+      async function onElicitation(params, { signal }) {
+        const server = relay.server;
+        const activeSessionId = relay.activeSessionId?.() ?? current ?? fallback;
+
+        // 1. Fulfill any decision already recorded through the MCP App approval card or session grant.
+        const preApproved = approvals.consumePreApproved(activeSessionId, params);
+        if (preApproved) return preApproved;
+
+        // 2. Native-app approval: prefer native MCP form elicitation when the client actually displays it.
+        const approval = nativeAppApprovalOptions(params);
+        if (approval) {
+          const attempt = await tryClientElicitation(server, nativeApprovalForm(params, approval), signal, true);
+          if (attempt.handled) {
+            const answer = attempt.answer;
+            if (answer?.action === 'accept' && typeof answer.content?.choice === 'string') {
+              return nativeAppApprovalResponse(params, answer.content.choice);
+            }
+            if (answer?.action === 'decline') return { action: 'decline' };
+            if (signal?.aborted) return { action: 'cancel' };
+          }
+          if (supportsMcpApps(server)) {
+            const token = approvals.openPending(activeSessionId, params);
+            if (token) noteApproval(token);
+          } else {
+            noteApproval(approval.resource);
+          }
+          // Cancel, not decline: nothing is decided, so a retry after approving is not refused.
           return { action: 'cancel' };
         }
-        if (clientCaps?.elicitation) {
-          try {
-            const answer = await server.elicitInput(params, { signal, timeout: APPROVAL_TIMEOUT_MS });
-            if (answer?.action === 'accept' || answer?.action === 'decline' || answer?.action === 'cancel') {
+
+        // 3. Browser-origin approval: prefer native elicitation, else fall back to MCP App card or origin hint.
+        const originReq = parseBrowserOriginApproval(params);
+        if (originReq) {
+          const attempt = await tryClientElicitation(server, params, signal, false);
+          if (attempt.handled) {
+            const answer = attempt.answer;
+            if (answer?.action === 'accept' || answer?.action === 'decline') {
               return answer;
             }
-          } catch {
-            // Fall through to cancel.
+            if (signal?.aborted) return { action: 'cancel' };
+          }
+          if (supportsMcpApps(server)) {
+            const token = approvals.openPending(activeSessionId, params);
+            if (token) noteApproval(token);
+          } else {
+            noteApproval(`${ORIGIN_TOKEN_PREFIX}${originReq.resource}`);
+          }
+          return { action: 'cancel' };
+        }
+
+        // 4. Other elicitations: forward if supported, else cancel.
+        const other = await tryClientElicitation(server, params, signal, false);
+        if (other.handled) {
+          const answer = other.answer;
+          if (answer?.action === 'accept' || answer?.action === 'decline' || answer?.action === 'cancel') {
+            return answer;
           }
         }
         return { action: 'cancel' };
@@ -146,6 +216,7 @@ export function runAntigravityRelay({ env = process.env, directory = controlDire
         }
         // Stop
         const stopEvent = stopEventOf(terminationReason);
+        approvals.clearSession(conversationId);
         if (current === undefined && sessions.has(fallback) && !sessions.has(conversationId)) {
           current = conversationId;
           if (sessions.get(fallback).told) stateOf(conversationId).told = true;
@@ -161,9 +232,15 @@ export function runAntigravityRelay({ env = process.env, directory = controlDire
         onHook,
         onElicitation,
         describeTool: mergedToolDescriptor,
+        extraTools: () => approvals.tools(relay.server),
+        callExtraTool: (tool, args, request) =>
+          approvals.callTool(tool, args, sessionOf(request.params) ?? relay.fallback, relay.server),
+        resources: {
+          list: () => approvals.listResources(),
+          read: (uri) => approvals.readResource(uri),
+        },
         // The conversation or subagent Antigravity names on the call, else the one hooks last reported.
-        sessionOf: ({ _meta }) => (typeof _meta?.[CONVERSATION_ID_META] === 'string' && _meta[CONVERSATION_ID_META]
-          ? _meta[CONVERSATION_ID_META] : current),
+        sessionOf,
       };
     },
   });
